@@ -1,0 +1,45 @@
+# Talos Linux.
+#
+# Node prerequisite (machine config), see
+# https://spegel.dev/docs/getting-started/#talos :
+#   machine:
+#     files:
+#       - path: /etc/cri/conf.d/20-customization.part
+#         op: create
+#         content: |
+#           [plugins."io.containerd.cri.v1.images"]
+#             discard_unpacked_layers = false
+#
+# Talos enforces the "baseline" Pod Security level by default; this chart
+# creates the spegel and kruise namespaces with the "privileged" label
+# (namespaces.*.podSecurity). The release namespace only runs the spreader,
+# which is "restricted"-compliant.
+
+spegel:
+  spegel:
+    # Talos generates its CRI config from fragments; registry hosts live here.
+    containerdRegistryConfigPath: /etc/cri/conf.d/hosts
+
+kruise:
+  daemon:
+    socketLocation: /run
+
+spreader:
+  dryRun: true
+  replication:
+    # On-prem, label nodes per physical host (e.g. one zone per
+    # hypervisor) so copies land on another host and pulls are throttled per
+    # host uplink.
+    zoneLabel: topology.kubernetes.io/zone
+    maxInflightPerZone: 1
+  nodes:
+    # Talos control-plane nodes are often small: only small images, low cap.
+    allowControlPlane: true
+    controlPlaneMaxImageMB: 700
+    controlPlaneMaxUsage: 0.65
+  disk:
+    source: prometheus
+    prometheus:
+      url: http://prometheus-server.monitoring.svc
+      # Talos: containerd data lives on the EPHEMERAL partition mounted at /var.
+      mountpoints: ["/var"]

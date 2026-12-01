@@ -1,0 +1,77 @@
+{{- if and .Values.spreader.enabled .Values.spreader.rbac.create }}
+{{- $podNs := eq .Values.spreader.images.pullSecretImages "podNamespace" }}
+# Cluster-wide READ-ONLY inventory. Deliberately no `nodes/proxy` unless
+# spreader.disk.source=kubelet-summary (it grants kubelet API access, exec included).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps.kruise.io"]
+    resources: ["nodeimages"]
+    verbs: ["get", "list"]
+  {{- if eq .Values.spreader.disk.source "kubelet-summary" }}
+  # WARNING: nodes/proxy = full kubelet API (including exec/attach on every pod).
+  - apiGroups: [""]
+    resources: ["nodes/proxy"]
+    verbs: ["get"]
+  {{- end }}
+  {{- if $podNs }}
+  # pullSecretImages=podNamespace: ImagePullJobs are created next to the pod
+  # that owns the imagePullSecrets.
+  - apiGroups: ["apps.kruise.io"]
+    resources: ["imagepulljobs"]
+    verbs: ["get", "list", "create", "delete"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "image-spreader.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "image-spreader.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if not $podNs }}
+---
+# Write access limited to ImagePullJobs of a single namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  namespace: {{ include "image-spreader.jobNamespace" . }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps.kruise.io"]
+    resources: ["imagepulljobs"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  namespace: {{ include "image-spreader.jobNamespace" . }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "image-spreader.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "image-spreader.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

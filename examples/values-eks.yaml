@@ -1,0 +1,112 @@
+# Amazon EKS (AL2023 managed node groups or Karpenter).
+#
+# 1. Node prerequisite - AL2023 sets discard_unpacked_layers = true by default
+#    (https://github.com/awslabs/amazon-eks-ami, nodeadm containerd template).
+#    Add a nodeadm NodeConfig to the launch template user data
+#    (https://spegel.dev/docs/getting-started/#eks):
+#
+#      MIME-Version: 1.0
+#      Content-Type: multipart/mixed; boundary="BOUNDARY"
+#
+#      --BOUNDARY
+#      Content-Type: application/node.eks.aws
+#
+#      ---
+#      apiVersion: node.eks.aws/v1alpha1
+#      kind: NodeConfig
+#      spec:
+#        containerd:
+#          config: |
+#            [plugins."io.containerd.cri.v1.images".registry]
+#              config_path = "/etc/containerd/certs.d"
+#            [plugins.'io.containerd.cri.v1.images']
+#              discard_unpacked_layers = false
+#      --BOUNDARY--
+#
+#    Karpenter: put the same NodeConfig in EC2NodeClass.spec.userData.
+#    Only NEW nodes get it - roll your node groups.
+#
+# 2. Bottlerocket: see README "Bottlerocket" (bootstrap container, and
+#    spegel.spegel.containerdMirrorAdd=false).
+#
+# 3. Fargate pods are ignored: no containerd/DaemonSet on Fargate nodes.
+
+spegel:
+  spegel:
+    containerdRegistryConfigPath: /etc/containerd/certs.d
+  serviceMonitor:
+    enabled: true
+
+kruise:
+  daemon:
+    socketLocation: /run
+    # Private ECR images are pulled with the node's IAM role by the kubelet,
+    # without imagePullSecrets. kruise-daemon does NOT use the kubelet
+    # credential provider by itself: point it at the binary shipped in the
+    # EKS AL2023 AMI. (Copies served by a Spegel peer need no credentials,
+    # but the fallback to ECR does.) Alternatively, exclude ECR images with
+    # spreader.images.exclude.
+    credentialProvider:
+      enable: true
+      configmap: credential-provider-config
+      # Directory containing the ecr-credential-provider binary on AL2023.
+      hostPath: /etc/eks/image-credential-provider
+
+# Rendered as ConfigMap kruise-system/credential-provider-config.
+# Same content as /etc/eks/image-credential-provider/config.json on AL2023.
+kruiseCredentialProvider:
+  config: |
+    apiVersion: kubelet.config.k8s.io/v1
+    kind: CredentialProviderConfig
+    providers:
+      - name: ecr-credential-provider
+        apiVersion: credentialprovider.kubelet.k8s.io/v1
+        defaultCacheDuration: "12h"
+        matchImages:
+          - "*.dkr.ecr.*.amazonaws.com"
+          - "*.dkr-ecr.*.on.aws"
+          - "*.dkr.ecr.*.amazonaws.com.cn"
+          - "*.dkr-ecr.*.on.amazonwebservices.com.cn"
+          - "*.dkr.ecr-fips.*.amazonaws.com"
+          - "*.dkr-ecr-fips.*.on.aws"
+          - "public.ecr.aws"
+
+spreader:
+  dryRun: true
+  # If Docker Hub is rate limited / blocked, mirror the python image to ECR:
+  # image:
+  #   registry: 123456789012.dkr.ecr.eu-west-1.amazonaws.com
+  #   repository: mirror/python
+  replication:
+    minCopies: 2
+    # topology.kubernetes.io/zone = Availability Zone on EKS.
+    zoneLabel: topology.kubernetes.io/zone
+    # prefer: second copy in another AZ (survives an AZ outage, but a later
+    #         peer fetch across AZs is billed as inter-AZ data transfer).
+    # avoid:  keep copies in the same AZ (no inter-AZ transfer, less resilient).
+    zonePreference: prefer
+    # AZs have plenty of bandwidth; per-AZ throttling can be relaxed.
+    maxInflightPerZone: 2
+    maxPullsPerRun: 5
+  nodes:
+    # No control-plane nodes are visible on EKS.
+    allowControlPlane: false
+    excludeLabels:
+      eks.amazonaws.com/compute-type: fargate
+      type: virtual-kubelet
+      # Uncomment to avoid wasting copies on short-lived capacity:
+      # karpenter.sh/capacity-type: spot
+    # Karpenter/Cluster Autoscaler create and remove nodes; skip brand new ones.
+    minNodeAgeMinutes: 30
+  images:
+    # Optional: do not spread images from your own ECR at all.
+    # exclude: ['\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/']
+    excludeNamespaces: []
+  disk:
+    source: prometheus
+    prometheus:
+      url: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+      nodeLabels: [node, instance]
+      # AL2023: one root volume unless you mount a separate data volume.
+      mountpoints: ["/var/lib/containerd", "/"]
+      extraSelector: 'job="node-exporter"'

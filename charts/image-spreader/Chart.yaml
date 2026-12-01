@@ -1,0 +1,33 @@
+apiVersion: v2
+name: image-spreader
+description: >-
+  Keeps every container image used by running pods cached on at least N nodes,
+  so a P2P registry mirror (Spegel) can serve it after a reschedule instead of
+  pulling it from the internet again. Bundles Spegel and OpenKruise (both optional).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+keywords:
+  - spegel
+  - openkruise
+  - image
+  - cache
+  - p2p
+  - registry
+  - mirror
+  - containerd
+sources:
+  - https://github.com/spegel-org/spegel
+  - https://github.com/openkruise/kruise
+dependencies:
+  - name: spegel
+    version: "0.8.2"
+    repository: oci://ghcr.io/spegel-org/helm-charts
+    condition: spegel.enabled
+  - name: kruise
+    version: "1.9.3"
+    repository: https://openkruise.github.io/charts/
+    condition: kruise.enabled
+annotations:
+  artifacthub.io/license: Apache-2.0

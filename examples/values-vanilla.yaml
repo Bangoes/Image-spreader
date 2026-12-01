@@ -1,0 +1,51 @@
+# Vanilla / kubeadm cluster with containerd and kube-prometheus-stack.
+#
+# Node prerequisites (containerd, then restart it) - see README "Platform matrix":
+#   [plugins."io.containerd.cri.v1.images".registry]
+#     config_path = "/etc/containerd/certs.d"
+#   [plugins."io.containerd.cri.v1.images"]
+#     discard_unpacked_layers = false
+# (containerd 1.7 / config version 2: use plugins."io.containerd.grpc.v1.cri".registry
+#  and plugins."io.containerd.grpc.v1.cri".containerd instead.)
+#
+# helm upgrade --install image-spreader ./charts/image-spreader \
+#   -n image-spreader --create-namespace -f examples/values-vanilla.yaml
+
+spegel:
+  spegel:
+    containerdRegistryConfigPath: /etc/containerd/certs.d
+  serviceMonitor:
+    enabled: true
+
+kruise:
+  daemon:
+    socketLocation: /run
+
+spreader:
+  dryRun: true
+  replication:
+    minCopies: 2
+    maxPullsPerRun: 3
+    # On-prem: nodes are often labelled per rack / hypervisor host.
+    zoneLabel: topology.kubernetes.io/zone
+    zonePreference: prefer
+  nodes:
+    allowControlPlane: true
+    controlPlaneMaxImageMB: 700
+    controlPlaneMaxUsage: 0.65
+    workerMaxUsage: 0.75
+  disk:
+    source: prometheus
+    prometheus:
+      url: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+      # kube-prometheus-stack node-exporter runs with hostNetwork, so
+      # instance="<node IP>:9100" is matched against node addresses.
+      nodeLabels: [node, instance]
+      mountpoints: ["/var/lib/containerd", "/var", "/"]
+      extraSelector: 'job="node-exporter"'
+  metrics:
+    pushgatewayUrl: ""   # e.g. http://prometheus-pushgateway.monitoring.svc:9091
+
+dashboard:
+  enabled: true
+  namespace: monitoring

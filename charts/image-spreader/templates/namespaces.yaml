@@ -1,0 +1,20 @@
+{{- if and .Values.spegel.enabled .Values.namespaces.spegel.create }}
+{{- if ne .Values.namespaces.spegel.name (.Values.spegel.namespaceOverride | default .Release.Namespace) }}
+{{- fail "namespaces.spegel.name must equal spegel.namespaceOverride" }}
+{{- end }}
+{{- if ne .Values.namespaces.spegel.name .Release.Namespace }}
+{{ include "image-spreader.namespace" (dict "ns" .Values.namespaces.spegel "root" $) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.kruise.enabled .Values.namespaces.kruise.create }}
+{{- if ne .Values.namespaces.kruise.name .Values.kruise.installation.namespace }}
+{{- fail "namespaces.kruise.name must equal kruise.installation.namespace" }}
+{{- end }}
+{{- if .Values.kruise.installation.createNamespace }}
+{{- fail "set kruise.installation.createNamespace=false when namespaces.kruise.create=true (the namespace would be rendered twice)" }}
+{{- end }}
+{{- if ne .Values.namespaces.kruise.name .Release.Namespace }}
+---
+{{ include "image-spreader.namespace" (dict "ns" .Values.namespaces.kruise "root" $) }}
+{{- end }}
+{{- end }}

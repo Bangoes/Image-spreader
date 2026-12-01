@@ -1,0 +1,368 @@
+# Default values for image-spreader.
+#
+# Three components, each one optional:
+#   1. spegel     - P2P OCI registry mirror (DaemonSet) - subchart, key `spegel:`
+#   2. kruise     - OpenKruise, provides ImagePullJob/NodeImage - subchart, key `kruise:`
+#   3. spreader   - CronJob deciding which image to copy on which node (this chart)
+#
+# SAFETY: `dryRun: true` is the default. Install, read the spreader logs for a
+# few runs, then set `dryRun: false`. See README.md "Safety".
+
+# -----------------------------------------------------------------------------
+# Namespaces
+# -----------------------------------------------------------------------------
+# Spegel and kruise-daemon use hostNetwork + hostPath, which the "baseline" and
+# "restricted" Pod Security Standards reject. They therefore get their own
+# namespaces labelled `privileged`, created by this chart, so that the release
+# namespace (where only the spreader CronJob runs) can stay `restricted`.
+# Set `create: false` if you manage these namespaces yourself (they must exist
+# before installing, with a Pod Security level that allows host access).
+namespaces:
+  spegel:
+    create: true
+    # Must equal `spegel.namespaceOverride` below.
+    name: spegel
+    podSecurity: privileged
+    labels: {}
+  kruise:
+    create: true
+    # Must equal `kruise.installation.namespace` below.
+    name: kruise-system
+    podSecurity: privileged
+    labels: {}
+
+# -----------------------------------------------------------------------------
+# Spreader CronJob
+# -----------------------------------------------------------------------------
+spreader:
+  enabled: true
+
+  # Log decisions only, never create ImagePullJobs. Keep `true` until you have
+  # reviewed the logs (kubectl logs -n <ns> job/<latest job>).
+  dryRun: true
+
+  # Cron expression. Every run creates at most `maxPullsPerRun` pulls, so the
+  # time to converge is roughly (images below minCopies / maxPullsPerRun) runs.
+  schedule: "*/30 * * * *"
+  # Optional IANA time zone for the schedule (CronJob spec.timeZone), e.g. "Etc/UTC".
+  timeZone: ""
+  suspend: false
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  # Applies to the spreader Job itself (not to the image pulls).
+  activeDeadlineSeconds: 300
+  backoffLimit: 0
+
+  replication:
+    # Minimum number of nodes that must hold each image.
+    minCopies: 2
+    # Maximum number of new ImagePullJobs per run.
+    maxPullsPerRun: 3
+    # Maximum number of in-flight pulls per throttle domain (see throttleLabel).
+    # Unfinished jobs from previous runs count. There is also a hard limit of
+    # one in-flight pull per node.
+    maxInflightPerZone: 1
+    # Node label defining failure domains. Nodes without it are their own zone.
+    zoneLabel: topology.kubernetes.io/zone
+    # Node label grouping nodes that share a network uplink (e.g. a physical
+    # hypervisor host, a rack). Empty = same as zoneLabel.
+    throttleLabel: ""
+    # Where to put the next copy, relative to the zones that already hold it:
+    #   prefer - another zone first (best resilience; on clouds this may cost
+    #            cross-zone data transfer when the copy is fetched from a peer)
+    #   avoid  - the same zone first (cheapest; less resilient to a zone outage)
+    #   ignore - zone is not a criterion, only disk usage is
+    zonePreference: prefer
+
+  images:
+    # Tags that are never spread. Mutable tags must not be resolved through a
+    # P2P mirror (see spegel.spegel.registryFilters below).
+    skipTags: ["latest"]
+    # Python regular expressions matched (re.search) against the normalized
+    # reference, e.g. "docker.io/library/nginx:1.27".
+    include: []
+    exclude: []
+    excludeNamespaces: []
+    # Images of pods that use imagePullSecrets:
+    #   skip         - ignore them (default)
+    #   podNamespace - create the ImagePullJob in the pod's namespace and pass
+    #                  the pod's imagePullSecrets. Grants the spreader
+    #                  cluster-wide create/delete on ImagePullJobs.
+    pullSecretImages: skip
+
+  nodes:
+    controlPlaneLabels:
+      - node-role.kubernetes.io/control-plane
+      - node-role.kubernetes.io/master
+    # Control-plane nodes (where visible, i.e. not on managed clouds) only get
+    # small images and have a lower disk usage cap.
+    allowControlPlane: true
+    controlPlaneMaxImageMB: 700
+    controlPlaneMaxUsage: 0.65
+    # Keep this BELOW the kubelet imageGCHighThresholdPercent (default 85%),
+    # otherwise image GC deletes exactly the unused copies we just pulled.
+    workerMaxUsage: 0.75
+    # Nodes matching ANY of these labels are never targets and do not count as
+    # holders. Value "" means "label exists".
+    excludeLabels:
+      eks.amazonaws.com/compute-type: fargate
+      type: virtual-kubelet
+    # If set, only nodes matching ALL of these labels are targets/holders.
+    includeLabels: {}
+    # Nodes carrying any of these taint keys are never targets and do not count
+    # as holders (they are being drained / removed).
+    excludeTaints:
+      - karpenter.sh/disrupted
+      - ToBeDeletedByClusterAutoscaler
+      - DeletionCandidateOfClusterAutoscaler
+      - node.kubernetes.io/unschedulable
+    # Do not copy to nodes younger than this (0 = disabled). Useful with
+    # autoscalers that create short-lived nodes.
+    minNodeAgeMinutes: 0
+    # Only target nodes that have an OpenKruise NodeImage object, i.e. where
+    # kruise-daemon runs.
+    requireKruiseDaemon: true
+
+  disk:
+    # Where to read node disk usage from:
+    #   prometheus      - node-exporter metrics through the Prometheus HTTP API
+    #   none            - no disk check at all; you rely on the kubelet image GC
+    #                     thresholds only (risk: copies may push a node into
+    #                     image GC, which then evicts unused images, including
+    #                     these copies)
+    #   kubelet-summary - kubelet /stats/summary imageFs through the API server
+    #                     proxy. REQUIRES `nodes/proxy` RBAC, which also grants
+    #                     kubelet API access (exec into any pod on the node!).
+    #                     Opt-in only, read README "Security" first.
+    source: prometheus
+    # On-disk size ~= size reported in node.status.images x this factor
+    # (compressed layers + unpacked snapshots). Conservative default.
+    factor: 3
+    # Size assumed for images that are not listed in node.status.images.
+    defaultImageMB: 300
+    prometheus:
+      # e.g. http://prometheus-operated.monitoring.svc:9090
+      #      http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+      url: ""
+      # Labels tried, in order, to find the node of a node-exporter series.
+      # Values are matched against node names AND node addresses (ports are
+      # stripped), so "instance=10.0.1.2:9100" works too.
+      nodeLabels: [node, kubernetes_node, nodename, instance]
+      # Mountpoints tried in order; the first one with data for a node wins.
+      # Pick the filesystem holding /var/lib/containerd on your nodes.
+      mountpoints: ["/var/lib/containerd", "/var", "/"]
+      # Extra PromQL label matchers, e.g. 'job="node-exporter"'.
+      extraSelector: ""
+      timeoutSeconds: 15
+      # Optional bearer token, from an existing Secret.
+      bearerTokenSecret:
+        name: ""
+        key: token
+
+  # ImagePullJob API version: "" = auto-detect (v1beta1, else v1alpha1).
+  kruiseApiVersion: ""
+
+  pullJob:
+    # Namespace of the ImagePullJobs. "" = release namespace.
+    namespace: ""
+    # Per-node pull timeout and retries (ImagePullJob spec.pullPolicy).
+    timeoutSeconds: 900
+    backoffLimit: 2
+    activeDeadlineSeconds: 1800
+    # Finished jobs are garbage collected after this delay.
+    ttlSecondsAfterFinished: 3600
+    labels: {}
+
+  metrics:
+    # Print a JSON summary line at the end of every run (usable by log-based
+    # metrics: Loki, CloudWatch Logs metric filters, ...).
+    logSummary: true
+    # Optional Prometheus Pushgateway, e.g.
+    # http://prometheus-pushgateway.monitoring.svc:9091
+    pushgatewayUrl: ""
+    pushgatewayJob: image-spreader
+    # Extra grouping labels in the push URL, e.g. {cluster: prod-eu}.
+    groupingLabels: {}
+    # PrometheusRule (prometheus-operator CRD). Only useful with a Pushgateway.
+    prometheusRule:
+      enabled: false
+      labels: {}
+      # Alert when no successful run was pushed for this many seconds.
+      staleAfterSeconds: 7200
+      # Alert when images stay below minCopies for this long.
+      underReplicatedFor: 6h
+
+  image:
+    registry: docker.io
+    repository: library/python
+    tag: 3.13.18-alpine
+    # Optional, takes precedence over the tag when set (sha256:...).
+    digest: ""
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+  rbac:
+    create: true
+
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+
+  podAnnotations: {}
+  podLabels: {}
+  priorityClassName: ""
+  nodeSelector:
+    kubernetes.io/os: linux
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+# Grafana dashboard (Spegel P2P + spreader), as a ConfigMap for the Grafana
+# sidecar (kube-prometheus-stack / grafana chart: sidecar.dashboards.enabled).
+dashboard:
+  enabled: false
+  # "" = release namespace.
+  namespace: ""
+  labels:
+    grafana_dashboard: "1"
+  annotations: {}
+
+# -----------------------------------------------------------------------------
+# Spegel subchart - https://github.com/spegel-org/spegel
+# Every key below `spegel:` is passed to the Spegel chart.
+# Set `enabled: false` if Spegel (or k3s/RKE2 embedded Spegel) already runs.
+# -----------------------------------------------------------------------------
+spegel:
+  enabled: true
+  # Must equal `namespaces.spegel.name`.
+  namespaceOverride: spegel
+  spegel:
+    # Platform specific, see README "Platform matrix":
+    #   kubeadm / vanilla / EKS AL2023 / Bottlerocket: /etc/containerd/certs.d
+    #   Talos: /etc/cri/conf.d/hosts      GKE: /etc/containerd/hosts.d
+    containerdRegistryConfigPath: /etc/containerd/certs.d
+    containerdSock: /run/containerd/containerd.sock
+    containerdContentPath: /var/lib/containerd/io.containerd.content.v1.content
+    # Never resolve mutable tags through the P2P mirror. The generated
+    # hosts.toml gives Spegel the "resolve" capability, so a peer could answer
+    # a tag -> digest resolution with a STALE digest (a previously pulled
+    # ":latest"), even with imagePullPolicy: Always. This regex (from the Spegel
+    # chart docs) sends every ":latest" pull straight to the real registry.
+    registryFilters:
+      - ".*:latest$"
+  # Spegel's chart sets a memory request/limit only; add a CPU request so it is
+  # not starved on busy nodes. Tune after observing real usage.
+  resources:
+    requests:
+      cpu: 20m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+  # Spegel metrics: either enable its ServiceMonitor (prometheus-operator)...
+  serviceMonitor:
+    enabled: false
+  # ...or use annotation-based scraping, e.g.
+  # podAnnotations:
+  #   prometheus.io/scrape: "true"
+  #   prometheus.io/port: "9090"
+
+# -----------------------------------------------------------------------------
+# OpenKruise subchart - https://github.com/openkruise/kruise
+# Every key below `kruise:` is passed to the kruise chart.
+# Set `enabled: false` if OpenKruise (>= 1.5, ImagePullJobGate on) already runs.
+# -----------------------------------------------------------------------------
+kruise:
+  enabled: true
+  installation:
+    # Must equal `namespaces.kruise.name`. The namespace is created by this
+    # chart (with a Pod Security label), not by the kruise chart.
+    namespace: kruise-system
+    createNamespace: false
+  # MANDATORY: keep PodWebhook=false unless you need SidecarSet / pod
+  # readiness gates. With the kruise chart default, OpenKruise registers
+  # mutating/validating webhooks on CREATE/UPDATE of EVERY pod in the cluster
+  # (and on evictions) with failurePolicy: Fail: if kruise-manager is
+  # unavailable, no pod can be created anywhere. With this gate, the only
+  # remaining "Fail" webhooks concern OpenKruise's own CRs.
+  featureGates: "ImagePullJobGate=true,PodWebhook=false"
+  manager:
+    # One replica is enough now that it only serves OpenKruise's own CRs.
+    replicas: 1
+    log:
+      level: "2"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 200m
+        memory: 512Mi
+    # Keep the manager off control-plane nodes.
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: node-role.kubernetes.io/control-plane
+                operator: DoesNotExist
+  daemon:
+    enablePprof: false
+    # Directory mounted into kruise-daemon; it auto-detects containerd.sock or
+    # containerd/containerd.sock inside it. kubeadm/EKS/Talos: /run
+    # (/var/run is usually a symlink to it). k3s/RKE2: /run/k3s. k0s: /run/k0s.
+    socketLocation: /run
+    # "" = auto-detect. Otherwise a path RELATIVE to socketLocation.
+    socketFile: ""
+    # The kruise chart default is requests 0 (BestEffort: first to be killed
+    # under memory pressure).
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+    # kruise-daemon tolerates every taint (hardcoded in the kruise chart), so it
+    # also runs on control-plane nodes where they exist. Exclude virtual nodes:
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: type
+                  operator: NotIn
+                  values: ["virtual-kubelet"]
+                - key: eks.amazonaws.com/compute-type
+                  operator: NotIn
+                  values: ["fargate"]
+    # Private registries without imagePullSecrets (e.g. ECR through the node
+    # IAM role): see README "EKS" and `kruiseCredentialProvider` below.
+    credentialProvider:
+      enable: false
+
+# Optional ConfigMap `credential-provider-config` in the kruise namespace,
+# consumed by kruise-daemon when kruise.daemon.credentialProvider.enable=true.
+# Content: a kubelet CredentialProviderConfig (YAML). See examples/values-eks.yaml.
+kruiseCredentialProvider:
+  config: ""

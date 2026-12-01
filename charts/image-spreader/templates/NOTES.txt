@@ -1,0 +1,49 @@
+image-spreader {{ .Chart.Version }} installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+Components:
+  Spegel (P2P mirror) ....... {{ if .Values.spegel.enabled }}enabled, namespace {{ .Values.spegel.namespaceOverride | default .Release.Namespace }}{{ else }}disabled (bring your own){{ end }}
+  OpenKruise ................ {{ if .Values.kruise.enabled }}enabled, namespace {{ .Values.kruise.installation.namespace }}, featureGates={{ .Values.kruise.featureGates }}{{ else }}disabled (bring your own, ImagePullJobGate=true required){{ end }}
+  Spreader CronJob .......... {{ if .Values.spreader.enabled }}enabled, schedule "{{ .Values.spreader.schedule }}", dryRun={{ .Values.spreader.dryRun }}, minCopies={{ .Values.spreader.replication.minCopies }}{{ else }}disabled{{ end }}
+{{- if .Values.spreader.enabled }}
+  Disk usage source ......... {{ .Values.spreader.disk.source }}{{ if eq .Values.spreader.disk.source "prometheus" }} ({{ .Values.spreader.disk.prometheus.url | default "URL NOT SET: disk checks skipped in dry-run" }}){{ end }}
+{{- end }}
+{{- if .Values.kruise.enabled }}
+{{- if not (contains "PodWebhook=false" .Values.kruise.featureGates) }}
+
+WARNING: kruise.featureGates does not contain PodWebhook=false. OpenKruise now
+intercepts the creation of EVERY pod in the cluster with failurePolicy: Fail.
+If kruise-manager is down, no pod can be created. See README "Safety".
+{{- end }}
+{{- end }}
+{{- if eq .Values.spreader.disk.source "kubelet-summary" }}
+
+WARNING: disk.source=kubelet-summary grants the spreader `nodes/proxy`, i.e.
+access to the kubelet API of every node (including exec into any pod).
+{{- end }}
+
+1. Check that Spegel works BEFORE trusting the spreader (containerd must have
+   config_path set and discard_unpacked_layers=false, see README "Platform matrix"):
+
+   kubectl -n {{ .Values.spegel.namespaceOverride | default .Release.Namespace }} get pods -o wide
+   kubectl -n {{ .Values.spegel.namespaceOverride | default .Release.Namespace }} logs -l app.kubernetes.io/name=spegel --tail=20 --prefix
+
+{{- if .Values.spreader.enabled }}
+
+2. Trigger a run now instead of waiting for the schedule, and read the decisions:
+
+   kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "image-spreader.fullname" . }} {{ include "image-spreader.fullname" . }}-manual
+   kubectl -n {{ .Release.Namespace }} logs -f job/{{ include "image-spreader.fullname" . }}-manual
+
+   Lines starting with "[DRY-RUN] PULL" are the pulls that WOULD be created.
+   "SKIP" lines explain why an image cannot be placed (disk caps, zone throttling...).
+{{- if .Values.spreader.dryRun }}
+
+3. When the decisions look right, disable dry-run:
+
+   helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values --set spreader.dryRun=false
+
+   Then watch the pulls:
+
+   kubectl -n {{ include "image-spreader.jobNamespace" . }} get imagepulljobs -l app.kubernetes.io/managed-by=image-spreader -w
+{{- end }}
+{{- end }}

@@ -1,0 +1,603 @@
+# image-spreader
+
+Keep every container image used by your running pods cached on **at least N
+nodes**, so that a peer-to-peer registry mirror ([Spegel]) can serve it from a
+neighbour after a reschedule, instead of pulling it again from Docker Hub,
+GHCR, ECR or quay.io.
+
+image-spreader is a Helm chart with three parts, each one optional:
+
+| Component | What it does | Source |
+|---|---|---|
+| **Spegel** (subchart) | Stateless P2P OCI mirror. Each node shares the layers it already has with the other nodes, through containerd's native mirror configuration. | [spegel-org/spegel][Spegel] |
+| **OpenKruise** (subchart) | Provides `ImagePullJob`: *pull image X on node Y*. kruise-daemon pulls through the CRI, without starting a container, so it also works for distroless images. The pull goes through containerd, so it also goes through Spegel. | [openkruise/kruise][OpenKruise] |
+| **spreader** (this chart) | A CronJob (one small stdlib-only Python script) that decides **which image to copy to which node**, and creates the `ImagePullJob`s. | [`charts/image-spreader/files/spreader.py`](charts/image-spreader/files/spreader.py) |
+
+## Why
+
+Spegel only **shares** what nodes already have. An image that sits on a
+single node has no P2P source: if that node dies, is drained or is replaced
+by the autoscaler, the next pod has to pull it from the internet again. That
+can mean slow cold starts, Docker Hub rate limits, NAT gateway or egress
+costs, or an outage when the upstream registry is down.
+
+In practice many images exist on only one node: single-replica workloads,
+StatefulSets, large ML/media images, internal tools. image-spreader makes
+sure each of them has at least `minCopies` copies spread across failure
+domains. It is careful about disk space and network bandwidth while doing it.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph cp[API server]
+      pods[(Running pods)]
+      nodes[(Nodes<br/>status.images)]
+      ni[(NodeImage<br/>OpenKruise)]
+      ipj[(ImagePullJob)]
+    end
+    prom[(Prometheus<br/>node-exporter)]
+    cron[spreader CronJob<br/>every 30 min]
+    pods --> cron
+    nodes --> cron
+    ni --> cron
+    prom -. disk usage .-> cron
+    cron -- "create (1 node per job)" --> ipj
+    ipj --> kd[kruise-daemon<br/>on target node]
+    kd -- CRI PullImage --> ctd[containerd]
+    ctd -- "mirror (hosts.toml)" --> sp[Spegel on<br/>target node]
+    sp -- "P2P: layers from a peer" --> peer[Spegel on a node<br/>that has the image]
+    ctd -. "fallback when no peer has it" .-> reg[(Upstream registry)]
+```
+
+Every run (by default every 30 minutes) does the following:
+
+1. **Inventory.** It collects the images of running pods. It skips:
+   - pods owned by a DaemonSet (already on every node they target) and static pods;
+   - `:latest` and untagged references (mutable, see [Safety](#safety));
+   - digest-only references (`image@sha256:...`);
+   - pods that use `imagePullSecrets`, unless `images.pullSecretImages=podNamespace`;
+   - anything matched by `images.exclude` or `images.excludeNamespaces`.
+2. **Holders.** Nodes that already have an image are the union of
+   - `node.status.images` (the kubelet only reports **50 images per node** by
+     default, see [Limitations](#limitations));
+   - nodes currently running a pod with that image;
+   - OpenKruise `NodeImage` status entries in phase `Succeeded`;
+   - unfinished `ImagePullJob`s created by earlier runs (counted as future copies).
+
+   Only *usable peers* count: Ready, schedulable, and not excluded by label or
+   taint. A copy on a cordoned or `karpenter.sh/disrupted` node does not count.
+3. **Placement.** For each image with fewer than `minCopies` holders, largest
+   image first, it picks **one** target node:
+   - The node must be Ready and schedulable, not excluded, run kruise-daemon,
+     and be old enough (`minNodeAgeMinutes`).
+   - Its **projected** disk usage must stay below the cap: `workerMaxUsage`
+     (default 75%), or `controlPlaneMaxUsage` (65%) for control-plane nodes.
+     Control-plane nodes only get images smaller than `controlPlaneMaxImageMB`.
+   - Sorting: first by zone (`zonePreference`, by default a zone that does
+     not hold the image yet), then by the lowest projected usage **ratio**
+     (not absolute free space, which would always favour the largest nodes).
+4. **Throttling.** It creates at most `maxPullsPerRun` (3) jobs per run, keeps
+   at most one in-flight pull per node, and allows at most
+   `maxInflightPerZone` (1) in-flight pulls per zone, counting unfinished jobs
+   from earlier runs.
+5. **Action.** It creates an `ImagePullJob` with `selector.names: [node]`,
+   `completionPolicy: Always`, `activeDeadlineSeconds` and
+   `ttlSecondsAfterFinished`, so finished jobs are garbage collected.
+
+## Safety
+
+> **Read this section before setting `dryRun: false`.**
+
+### Dry-run is the default
+
+`spreader.dryRun: true` only **logs** decisions (`[DRY-RUN] PULL image -> node`).
+Run it for a few cycles, read the logs, and check that the targets, sizes and
+disk projections make sense for your cluster. Only then switch to
+`dryRun: false` ([procedure below](#from-dry-run-to-live)).
+
+### Pulls saturate links: conservative defaults and per-zone throttling
+
+This is a real incident from the cluster where this tool was first built.
+Two large pulls, about 2 GB and 500 MB, ran **in parallel** to two nodes that
+were VMs on the **same physical host**. That host had a slow uplink. The
+pulls saturated it, the Kubernetes API server VIP became unreachable, and
+containerd went down on one of the nodes for about 3 minutes.
+
+As a result:
+
+- There is **at most one in-flight pull per zone** (`maxInflightPerZone: 1`).
+  On-prem, give nodes that share an uplink (same hypervisor, rack or site)
+  the same `topology.kubernetes.io/zone` label, or set a dedicated
+  `replication.throttleLabel`.
+- There is at most one in-flight pull per node, and at most 3 new pulls per run.
+- Pulls are large on purpose (largest images first). If your nodes have small
+  links, lower `maxPullsPerRun` and consider `pullJob.timeoutSeconds`.
+
+On clouds with real availability zones you can relax this; see
+`examples/values-eks.yaml`.
+
+### Disk usage and kubelet image garbage collection
+
+A copied image is **not used** by any container on the target node. When the
+image filesystem crosses `imageGCHighThresholdPercent` (85% by default), the
+kubelet deletes unused images first, so it deletes these copies. Then the
+spreader copies them again: that is churn, not caching. For this reason:
+
+- Keep `workerMaxUsage` / `controlPlaneMaxUsage` clearly **below** your kubelet
+  `imageGCHighThresholdPercent` ([kubelet image GC][k8s-image-gc]).
+- If you set the kubelet `imageMaximumGCAge`, unused copies are removed after
+  that age and copied again on the next run.
+- `disk.factor` (3 by default) converts the size reported in
+  `node.status.images` into an estimate of disk usage (compressed layers in
+  the content store plus unpacked snapshots). Measure it on your nodes if you
+  can.
+- `disk.source: none` disables every disk check. Only use it if you are sure
+  the image GC thresholds protect you. Read the risk above first.
+
+### OpenKruise pod webhooks: `PodWebhook=false` is mandatory
+
+By default the OpenKruise chart registers mutating and validating webhooks on
+**CREATE and UPDATE of every pod in the cluster**, and on evictions, with
+`failurePolicy: Fail`. If kruise-manager is unavailable (node failure, bad
+upgrade, resource pressure), **no pod can be created anywhere in the
+cluster**, including the kruise-manager pod itself.
+
+This chart sets `kruise.featureGates: "ImagePullJobGate=true,PodWebhook=false"`.
+With that gate, the only webhooks left with `failurePolicy: Fail` concern
+OpenKruise's own resources (CloneSet, ImagePullJob, ...). The webhooks on
+built-in kinds (Deployment, Namespace, Service, ...) use `Ignore`. You lose
+the OpenKruise features that need pod webhooks (SidecarSet, pod readiness
+gates, ...), which image-spreader does not use. `kruise.manager.replicas` is
+set to 1 for the same reason. NOTES.txt prints a warning if the gate is
+missing.
+
+### Mutable tags (`:latest`) are excluded from Spegel
+
+The `hosts.toml` file that Spegel generates gives the local mirror the
+`resolve` capability in addition to `pull`. Containerd can therefore ask
+Spegel to resolve `:latest` to a digest, and a peer can answer with a
+**stale** digest (the last `:latest` *it* pulled), even with
+`imagePullPolicy: Always`. In a real case, a workload silently ran an older
+image than its own on-disk data, and crashed.
+
+This chart therefore sets `spegel.spegel.registryFilters: [".*:latest$"]`
+(the regex suggested by the Spegel chart), and the spreader never spreads
+`:latest` or untagged images. Add other mutable tags (`stable`, `main`, ...)
+to both lists if you use them. The k3s embedded mirror applies the same
+policy ([k3s docs][k3s-mirror]).
+
+### Security notes
+
+- **RBAC.** The spreader can read pods, nodes and NodeImages cluster-wide, and
+  can create and delete ImagePullJobs **in one namespace**. It can **not**
+  use `nodes/proxy`. The opt-in `disk.source: kubelet-summary` adds
+  `nodes/proxy get`, which gives access to the kubelet API of every node,
+  including exec into any pod ([kubelet authz][kubelet-authz]). Only use it if
+  you accept that.
+- **`pullSecretImages: podNamespace`** grants cluster-wide create and delete on
+  ImagePullJobs, because jobs must live next to the secrets they reference
+  ([OpenKruise docs][kruise-ipj]).
+- **Private images become available on more nodes.** This is how Spegel works
+  in general: a node that has an image can serve it to a pod without
+  credentials ([Spegel FAQ][spegel-faq]). The spreader adds more nodes that
+  have it. In multi-tenant clusters, keep `pullSecretImages: skip` (the
+  default) and use `images.exclude` for sensitive registries.
+- **Pod Security.** Spegel and kruise-daemon need `hostNetwork` and `hostPath`,
+  so they need the `privileged` [Pod Security Standard][psa]. The chart creates
+  the `spegel` and `kruise-system` namespaces with that label
+  (`namespaces.*`). The spreader pod itself is `restricted`-compliant: it runs
+  as non-root (65534) with a read-only root filesystem, drops ALL
+  capabilities, uses seccomp `RuntimeDefault` and disallows privilege
+  escalation. Keep the **release namespace** `restricted`.
+
+## Requirements
+
+- Kubernetes >= 1.27 with **containerd** on every node (Spegel only supports
+  containerd).
+- containerd configured for Spegel, on every node (see the
+  [platform matrix](#platform-matrix)):
+  - `config_path` set for the CRI registry plugin (registry `hosts.toml`
+    directory), and
+  - `discard_unpacked_layers = false`. Otherwise layers are deleted after
+    unpacking, and the node cannot serve them to peers. **Spegel exits if
+    either setting is wrong.**
+- Helm 3.8+ (OCI dependency for the Spegel chart).
+- Optional: Prometheus with node-exporter (disk usage), a Pushgateway
+  (metrics), Grafana with the dashboard sidecar.
+
+## Platform matrix
+
+Sources: [Spegel compatibility][spegel-compat], vendor repos linked per row.
+
+| Platform | `discard_unpacked_layers` default | Spegel `containerdRegistryConfigPath` | kruise `daemon.socketLocation` | Node prerequisite |
+|---|---|---|---|---|
+| kubeadm / vanilla containerd 2.x | `false` (containerd default) | `/etc/containerd/certs.d` | `/run` | Set `config_path` in `/etc/containerd/config.toml`, restart containerd |
+| **EKS AL2023** | **`true`** ([nodeadm template][eks-ctd]) | `/etc/containerd/certs.d` (already in `config_path`) | `/run` | nodeadm `NodeConfig` with `discard_unpacked_layers = false` ([below](#amazon-eks)) |
+| **EKS Bottlerocket** | not set (containerd default `false`) ([template][br-ctd]) | `/etc/containerd/certs.d` | `/run` | Bootstrap container writes the mirror; `spegel.spegel.containerdMirrorAdd=false` ([below](#bottlerocket)) |
+| Talos | `true` | `/etc/cri/conf.d/hosts` | `/run` | Machine config file `/etc/cri/conf.d/20-customization.part` ([example](examples/values-talos.yaml)) |
+| GKE | `true` | `/etc/containerd/hosts.d` | `/run` | Startup script + dummy registry host, new nodes only; set `spegel.priorityClassName: ""` ([Spegel docs][spegel-compat]) |
+| AKS | works out of the box (per Spegel) | `/etc/containerd/certs.d` | `/run` | none; consider `kruise.webhookConfiguration.aksIntegration: true` |
+| k3s / RKE2 | n/a | **use the embedded Spegel**: `spegel.enabled=false` | `/run/k3s` | `--embedded-registry` + `mirrors` in `registries.yaml` ([k3s][k3s-mirror], [RKE2][rke2-mirror]) |
+| k0s | see Spegel docs | `/etc/containerd/certs.d` | `/run/k0s` | `/etc/k0s/containerd.d/spegel.toml`; `spegel.spegel.containerdSock=/run/k0s/containerd.sock` |
+| kind | `true` | `/etc/containerd/certs.d` | `/run` | `containerdConfigPatches` (see Spegel docs) |
+
+kruise-daemon mounts `socketLocation` and auto-detects `containerd.sock` or
+`containerd/containerd.sock` inside it ([source][kruise-sock]); it then pulls
+through the CRI API. Use `kruise.daemon.socketFile` for any other layout.
+
+Containerd 1.7 (config `version = 2`) uses different section names:
+`[plugins."io.containerd.grpc.v1.cri".registry] config_path` and
+`[plugins."io.containerd.grpc.v1.cri".containerd] discard_unpacked_layers`.
+
+To check a node: `containerd config dump | grep -E 'config_path|discard_unpacked_layers'`.
+
+### Amazon EKS
+
+See [`examples/values-eks.yaml`](examples/values-eks.yaml).
+
+- **containerd (AL2023).** The EKS AL2023 AMI renders containerd's config with
+  `discard_unpacked_layers = true` ([source][eks-ctd]). Override it with a
+  nodeadm `NodeConfig` in the launch template user data (managed node groups)
+  or in `EC2NodeClass.spec.userData` (Karpenter):
+
+  ```yaml
+  apiVersion: node.eks.aws/v1alpha1
+  kind: NodeConfig
+  spec:
+    containerd:
+      config: |
+        [plugins."io.containerd.cri.v1.images".registry]
+          config_path = "/etc/containerd/certs.d"
+        [plugins.'io.containerd.cri.v1.images']
+          discard_unpacked_layers = false
+  ```
+
+  This only applies to new nodes, so roll your node groups or NodePools. The
+  snippet uses containerd 2.x section names. If your AMI still ships
+  containerd 1.7, use the 1.7 names above.
+- **Amazon Linux 2** AMIs are end of life and not covered.
+- **Private ECR images.** On EKS the kubelet authenticates to ECR with the
+  node IAM role through `ecr-credential-provider`, and pods use no
+  `imagePullSecrets`. kruise-daemon does **not** use the kubelet's
+  credential provider automatically. The EKS example enables
+  `kruise.daemon.credentialProvider` and points it at the binary that the
+  AL2023 AMI ships in `/etc/eks/image-credential-provider`
+  ([nodeadm source][eks-ecp], [OpenKruise docs][kruise-ipj]). kruise-daemon
+  uses `hostNetwork`, so it reaches the instance metadata service like the
+  kubelet does. A copy served by a Spegel peer needs no credentials, but the
+  fallback to ECR does. Alternative: exclude ECR images with `images.exclude`.
+- **Cross-AZ cost.** On EKS `topology.kubernetes.io/zone` is the
+  Availability Zone. With `zonePreference: prefer` (the default), the second
+  copy goes to **another AZ**. That gives the best resilience, but the bytes
+  of the P2P transfer are billed as inter-AZ data transfer (per GB, in each
+  direction, see [AWS pricing][aws-dt]). With `avoid`, copies stay in the
+  same AZ, which is cheaper but does not protect against an AZ outage. Either
+  way, a P2P fetch inside the VPC is usually much cheaper than pulling
+  through a NAT gateway from the internet.
+- **No control-plane nodes** are visible on EKS. That is expected, and you can
+  set `nodes.allowControlPlane: false`.
+- **Fargate.** Fargate "nodes" have no containerd that you can reach and run
+  no DaemonSets. They are excluded by default
+  (`eks.amazonaws.com/compute-type: fargate` in `nodes.excludeLabels` and in
+  the kruise-daemon affinity).
+- **Karpenter / Cluster Autoscaler.** Nodes come and go, and a copy to a node
+  that is removed an hour later is wasted bandwidth. Use
+  `nodes.minNodeAgeMinutes`, and add labels such as
+  `karpenter.sh/capacity-type: spot` to `nodes.excludeLabels` if that pool is
+  short-lived. Nodes tainted `karpenter.sh/disrupted` or
+  `ToBeDeletedByClusterAutoscaler` are skipped by default. Copies also add
+  disk usage that Karpenter's consolidation does not know about.
+- **Spreader image.** `docker.io/library/python:<pinned>-alpine`. If your
+  nodes cannot reach Docker Hub, mirror it to ECR and set
+  `spreader.image.registry` / `repository`.
+- **Disk metrics.** node-exporter from kube-prometheus-stack runs with
+  `hostNetwork`, so `instance="<node IP>:9100"`. The spreader matches label
+  values against node names **and node addresses**, with the port stripped.
+  AL2023 usually has a single root volume: `mountpoints: ["/var/lib/containerd", "/"]`.
+  Amazon Managed Prometheus needs SigV4 signing, which the spreader does not
+  support. Use an in-cluster Prometheus, `disk.source: none`, or a proxy.
+
+### Bottlerocket
+
+Bottlerocket renders `/etc/containerd` from its settings API, so Spegel cannot
+write its mirror config there. As [documented by Spegel][spegel-compat]:
+
+1. Add a bootstrap container that runs
+   `apiclient set container-registry.mirrors` with `"*"` pointing to
+   `http://<node IP>:<spegel.service.registry.nodePort>`. Requires
+   Bottlerocket >= 1.56. The Spegel docs example uses port `30021`. Use the
+   `nodePort` of the Spegel chart version you deploy (`30020` in chart 0.8.2).
+2. Set `spegel.spegel.containerdMirrorAdd: false`.
+
+The Bottlerocket containerd template does not set `discard_unpacked_layers`
+([template][br-ctd]), so the containerd default (`false`) applies.
+kruise-daemon on Bottlerocket (SELinux, credential provider path) has **not
+been verified**. Test it in dry-run first, then with a single image.
+
+## Install
+
+The chart is not published to a Helm repository yet. Install it from a clone
+of this repository:
+
+```bash
+git clone https://github.com/<org>/image-spreader.git
+cd image-spreader
+helm dependency build charts/image-spreader     # fetches Spegel + OpenKruise charts
+
+kubectl create namespace image-spreader
+kubectl label namespace image-spreader pod-security.kubernetes.io/enforce=restricted
+
+helm upgrade --install image-spreader charts/image-spreader \
+  --namespace image-spreader \
+  -f examples/values-vanilla.yaml          # or values-eks.yaml / values-talos.yaml
+```
+
+This creates:
+
+| Namespace | Content | Pod Security |
+|---|---|---|
+| `spegel` (created by the chart) | Spegel DaemonSet | privileged |
+| `kruise-system` (created by the chart) | kruise-manager, kruise-daemon, webhooks, CRDs | privileged |
+| `kruise-daemon-config` (created by the kruise chart) | kruise-daemon config secrets | n/a |
+| release namespace | spreader CronJob, ConfigMap, RBAC, ImagePullJobs | restricted |
+
+### Bring your own Spegel / OpenKruise
+
+If Spegel or OpenKruise already runs in the cluster, **disable the bundled
+copy**. Two OpenKruise installs means conflicting CRDs and webhooks. Two
+Spegel DaemonSets means conflicting host ports and mirror config.
+
+```yaml
+spegel:
+  enabled: false      # also for k3s/RKE2 embedded Spegel
+kruise:
+  enabled: false      # requires OpenKruise >= 1.5 with ImagePullJobGate=true
+```
+
+The spreader auto-detects the ImagePullJob API version (`v1beta1`, else
+`v1alpha1`). Check that your existing OpenKruise install runs with
+`PodWebhook=false`, or that you accept the pod webhooks
+([Safety](#openkruise-pod-webhooks-podwebhookfalse-is-mandatory)).
+
+### From dry-run to live
+
+```bash
+# 1. Is Spegel healthy? (Pods crash-loop if containerd is not configured.)
+kubectl -n spegel get pods -o wide
+
+# 2. Run the spreader now and read its decisions
+kubectl -n image-spreader create job --from=cronjob/image-spreader manual-1
+kubectl -n image-spreader logs -f job/manual-1
+```
+
+Example output:
+
+```text
+2026-01-01T10:00:02Z 212 images tracked, 41 below 2 copies, 0 pull(s) in flight, 9/9 nodes eligible; skipped: mutable-tag=7, digest-only=3, pull-secret=2, filtered=0
+2026-01-01T10:00:02Z [DRY-RUN] PULL docker.io/example/big-app:4.2.0 (1840 MiB, ~5.4 GiB on disk) -> node-b2 (already on ['node-a1'])
+2026-01-01T10:00:02Z [DRY-RUN] PULL ghcr.io/example/api:1.9.3 (420 MiB, ~1.2 GiB on disk) -> node-c1 (already on ['node-b1'])
+2026-01-01T10:00:02Z SKIP quay.io/example/huge:7 on ['node-a1']: no target satisfies the constraints {"disk-usage-cap": 6, "zone-busy": 2}
+2026-01-01T10:00:02Z done: 2 pull(s) simulated, 39 image(s) still below 2 copies
+{"dryRun": true, "images_tracked": 212, ...}
+```
+
+Check that:
+
+- targets spread across zones the way you expect;
+- the `~X GiB on disk` projections and the usage caps leave room below your
+  kubelet GC threshold;
+- nothing sensitive is in the list (otherwise use `images.exclude`).
+
+Then:
+
+```bash
+helm upgrade image-spreader charts/image-spreader -n image-spreader \
+  --reuse-values --set spreader.dryRun=false
+kubectl -n image-spreader get imagepulljobs -l app.kubernetes.io/managed-by=image-spreader -w
+```
+
+When dry-run is off, a missing `disk.prometheus.url` with
+`disk.source: prometheus` makes the chart **refuse to render**. In dry-run,
+disk checks are only skipped, with a warning.
+
+## Configuration
+
+All values are documented in
+[`charts/image-spreader/values.yaml`](charts/image-spreader/values.yaml) and
+validated by `values.schema.json`. The most important ones:
+
+| Key | Default | Description |
+|---|---|---|
+| `spreader.dryRun` | `true` | Only log decisions |
+| `spreader.schedule` | `*/30 * * * *` | CronJob schedule |
+| `spreader.replication.minCopies` | `2` | Target number of nodes holding each image |
+| `spreader.replication.maxPullsPerRun` | `3` | New ImagePullJobs per run |
+| `spreader.replication.maxInflightPerZone` | `1` | In-flight pulls per throttle domain (plus a hard limit of 1 per node) |
+| `spreader.replication.zoneLabel` | `topology.kubernetes.io/zone` | Failure domain label (nodes without it are their own zone) |
+| `spreader.replication.throttleLabel` | `""` | Label grouping nodes that share an uplink (defaults to `zoneLabel`) |
+| `spreader.replication.zonePreference` | `prefer` | `prefer` / `avoid` / `ignore` another zone for the next copy |
+| `spreader.images.skipTags` | `[latest]` | Never spread these tags |
+| `spreader.images.include` / `exclude` | `[]` | Python regexes on the normalized reference |
+| `spreader.images.pullSecretImages` | `skip` | `skip` or `podNamespace` |
+| `spreader.nodes.workerMaxUsage` | `0.75` | Max projected disk usage on workers |
+| `spreader.nodes.allowControlPlane` | `true` | Control-plane nodes may receive small images |
+| `spreader.nodes.controlPlaneMaxImageMB` / `controlPlaneMaxUsage` | `700` / `0.65` | Control-plane limits |
+| `spreader.nodes.excludeLabels` | Fargate, virtual-kubelet | Never targets, never counted as holders |
+| `spreader.nodes.excludeTaints` | Karpenter / CA deletion taints | Same, by taint key |
+| `spreader.nodes.minNodeAgeMinutes` | `0` | Skip young nodes (autoscaling) |
+| `spreader.disk.source` | `prometheus` | `prometheus` / `none` / `kubelet-summary` (needs `nodes/proxy`) |
+| `spreader.disk.prometheus.url` | `""` | Prometheus base URL |
+| `spreader.disk.prometheus.nodeLabels` | `[node, kubernetes_node, nodename, instance]` | Labels tried to identify the node (matched against names **and** IPs) |
+| `spreader.disk.prometheus.mountpoints` | `[/var/lib/containerd, /var, /]` | First mountpoint with data wins, per node |
+| `spreader.disk.factor` | `3` | On-disk size / reported image size |
+| `spreader.metrics.pushgatewayUrl` | `""` | Optional Pushgateway |
+| `dashboard.enabled` | `false` | Grafana dashboard ConfigMap (sidecar) |
+| `spegel.enabled` / `kruise.enabled` | `true` | Bundled dependencies |
+| `kruise.featureGates` | `ImagePullJobGate=true,PodWebhook=false` | **Keep `PodWebhook=false`** |
+
+Subchart values go under `spegel:` and `kruise:`. Note the double key for the
+Spegel chart's own `spegel:` section: `spegel.spegel.containerdRegistryConfigPath`.
+
+### Argo CD
+
+kruise-manager rewrites several objects that the kruise chart renders, at
+runtime: it generates the webhook certificates, injects the `caBundle`,
+removes webhooks of disabled features, and patches CRD conversion services.
+With self-heal enabled, Argo CD would fight it on every sync. Add:
+
+```yaml
+spec:
+  ignoreDifferences:
+    - kind: Secret
+      name: kruise-webhook-certs
+      jsonPointers: [/data]
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+      jsonPointers: [/webhooks, /metadata/annotations/template]
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      jsonPointers: [/webhooks, /metadata/annotations/template]
+    - group: apiextensions.k8s.io
+      kind: CustomResourceDefinition
+      jsonPointers: [/spec/conversion/webhook/clientConfig]
+  syncPolicy:
+    syncOptions:
+      - RespectIgnoreDifferences=true
+```
+
+Argo CD renders the chart with `helm template`, so `lookup` does not work and
+the `kruise-webhook-certs` Secret is rendered empty. kruise-manager fills it
+in, and the ignore rule above keeps Argo CD from emptying it again. Check
+how your Argo CD version handles Helm `pre-delete` / `post-delete` hooks
+(Spegel's node cleanup, OpenKruise's pre-delete check) before relying on them.
+
+## Metrics and dashboard
+
+The spreader is a short-lived Job, so there is nothing to scrape. It offers
+two ways to export metrics:
+
+1. **Log summary (always on, no dependency).** The last line of every run is
+   one JSON object (`"msg": "image-spreader summary"`) with `images_tracked`,
+   `images_under_replicated`, `images_still_under_replicated`,
+   `pulls_created`, `nodes_eligible`, the skip counters, `success` and
+   `dryRun`. Turn it into metrics with Loki recording rules, CloudWatch Logs
+   metric filters, Datadog log metrics, and so on.
+2. **Pushgateway (optional).** Set `spreader.metrics.pushgatewayUrl`. The run
+   pushes these gauges:
+
+   | Metric | Meaning |
+   |---|---|
+   | `image_spreader_images_tracked` | Images of running pods considered |
+   | `image_spreader_images_under_replicated` | Below `minCopies` at start of run |
+   | `image_spreader_images_still_under_replicated` | Below `minCopies` after this run's (planned) pulls |
+   | `image_spreader_images_unplaceable` | No node satisfied the constraints |
+   | `image_spreader_pulls_created` / `_planned` / `_inflight` | Pull activity |
+   | `image_spreader_images_skipped{reason}` | Skipped references by reason |
+   | `image_spreader_nodes_eligible` | Nodes allowed to receive copies |
+   | `image_spreader_dry_run` | 1 in dry-run |
+   | `image_spreader_last_run_success` / `_last_run_timestamp_seconds` | Liveness |
+
+   Scrape the Pushgateway with `honor_labels: true`. With
+   `spreader.metrics.prometheusRule.enabled=true` the chart adds two alerts
+   (`ImageSpreaderNotRunning`, `ImageSpreaderImagesUnderReplicated`). This
+   requires the prometheus-operator CRDs.
+
+**Spegel metrics.** Set `spegel.serviceMonitor.enabled=true`
+(prometheus-operator), or annotate the pods for annotation-based scraping
+(`spegel.podAnnotations`).
+
+**Dashboard.** Set `dashboard.enabled=true` to ship
+`dashboards/image-spreader.json` as a ConfigMap labelled `grafana_dashboard: "1"`
+(the Grafana sidecar convention, configurable). It has a `$datasource`
+variable, so it does not depend on a data source name, a `$spegel_namespace`
+variable, and a `$peer_label` variable (`pod` / `node` / `instance`). It
+shows the P2P hit ratio, bytes served by peers, miss latency, per-peer
+activity, Spegel CPU and memory, and the spreader's replication status. You
+can also import the JSON file by hand.
+
+## Limitations
+
+- **The kubelet reports at most 50 images per node** in `node.status.images`
+  (`nodeStatusMaxImages`, [kubelet config][kubelet-config]). The rest is
+  invisible. Consequence: at worst a **superfluous** copy. The spreader may
+  under-count the holders of an image and add one copy more than needed.
+  Pods running the image and OpenKruise `NodeImage` status partly compensate.
+  You can raise the limit (`-1` = unlimited) at the cost of larger Node
+  objects.
+- **Digest-only and `:latest` images are not spread.** Pin tags.
+- **Images that only DaemonSets use** are not considered (they are already on
+  every node the DaemonSet targets).
+- **Wasted copies** on nodes that the autoscaler removes soon after. See
+  `minNodeAgeMinutes` and `excludeLabels`.
+- **Spegel does not choose peers by zone** (as far as we know). A P2P fetch
+  may cross zones even with `zonePreference: avoid`.
+- **Prometheus authentication:** only an optional bearer token
+  (`disk.prometheus.bearerTokenSecret`). No SigV4 or mTLS.
+- **Containerd only.** CRI-O nodes are not supported by Spegel.
+- **EKS SOCI snapshotter / lazy loading:** interaction with Spegel and
+  ImagePullJob not verified.
+
+## Uninstall
+
+```bash
+helm uninstall image-spreader -n image-spreader
+```
+
+- OpenKruise's **pre-delete hook** refuses to uninstall while OpenKruise
+  workloads (CloneSet, Advanced StatefulSet/DaemonSet) still exist.
+- The OpenKruise **CRDs are templates** of the kruise chart
+  (`kruise.crds.managed: true`), so uninstalling deletes them, **and every
+  OpenKruise object in the cluster**. If something else uses OpenKruise, use
+  `kruise.enabled: false` (bring your own).
+- Spegel's post-delete hook removes the mirror configuration from the nodes.
+  Containerd then pulls directly from upstream registries again.
+- The `spegel` and `kruise-system` namespaces carry
+  `helm.sh/resource-policy: keep` and are **not** deleted. Remove them by hand
+  when they are empty. Images already copied stay on the nodes until the
+  kubelet garbage-collects them.
+
+## Development
+
+```bash
+python3 -m py_compile charts/image-spreader/files/spreader.py
+python3 -m unittest discover -s tests -v        # no network, no cluster
+helm dependency build charts/image-spreader
+helm lint --strict charts/image-spreader
+for f in examples/values-*.yaml; do helm template t charts/image-spreader -f "$f" >/dev/null; done
+python3 hack/gen-dashboard.py                   # regenerate the Grafana dashboard
+```
+
+The script uses only the Python standard library. It reads its configuration
+from `/app/config.json`, which is rendered from values (see `DEFAULTS` in
+`spreader.py` for the key mapping). `DRY_RUN=true|false` in the environment
+overrides it.
+
+## Credits
+
+- [Spegel] by the Spegel authors: the P2P mirror that makes the copies useful.
+- [OpenKruise] by the OpenKruise authors: `ImagePullJob` / `NodeImage` and
+  kruise-daemon.
+
+image-spreader is not affiliated with either project.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
+
+[Spegel]: https://github.com/spegel-org/spegel
+[OpenKruise]: https://github.com/openkruise/kruise
+[spegel-compat]: https://spegel.dev/docs/getting-started/#compatibility
+[spegel-faq]: https://spegel.dev/docs/faq/
+[kruise-ipj]: https://openkruise.io/docs/user-manuals/imagepulljob
+[kruise-sock]: https://github.com/openkruise/kruise/blob/v1.9.3/pkg/daemon/criruntime/factory_unix.go
+[eks-ctd]: https://github.com/awslabs/amazon-eks-ami/blob/main/nodeadm/internal/containerd/config2.template.toml
+[eks-ecp]: https://github.com/awslabs/amazon-eks-ami/blob/main/nodeadm/internal/kubelet/image-credential-provider.go
+[br-ctd]: https://github.com/bottlerocket-os/bottlerocket-core-kit/blob/develop/packages/containerd-2.2/containerd-config-toml_k8s_containerd_sock
+[k3s-mirror]: https://docs.k3s.io/installation/registry-mirror
+[rke2-mirror]: https://docs.rke2.io/install/registry_mirror
+[k8s-image-gc]: https://kubernetes.io/docs/concepts/architecture/garbage-collection/#containers-images
+[kubelet-config]: https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/
+[kubelet-authz]: https://kubernetes.io/docs/reference/access-authn-authz/kubelet-authn-authz/
+[psa]: https://kubernetes.io/docs/concepts/security/pod-security-standards/
+[aws-dt]: https://aws.amazon.com/ec2/pricing/on-demand/#Data_Transfer_within_the_same_AWS_Region

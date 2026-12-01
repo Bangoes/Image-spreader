@@ -1,0 +1,9 @@
+dependencies:
+- name: spegel
+  repository: oci://ghcr.io/spegel-org/helm-charts
+  version: 0.8.2
+- name: kruise
+  repository: https://openkruise.github.io/charts/
+  version: 1.9.3
+digest: sha256:55a4a4b42dd4641a38dc135d514b90dccd9d520f62e1d9a794e0998a777cc807
+generated: "2026-12-01T23:47:02.618656118+01:00"

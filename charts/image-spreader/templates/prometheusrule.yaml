@@ -1,0 +1,43 @@
+{{- if and .Values.spreader.enabled .Values.spreader.metrics.prometheusRule.enabled }}
+{{- $m := .Values.spreader.metrics }}
+{{- if not $m.pushgatewayUrl }}
+{{- fail "spreader.metrics.prometheusRule.enabled requires spreader.metrics.pushgatewayUrl" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+    {{- with $m.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: image-spreader
+      rules:
+        - alert: ImageSpreaderNotRunning
+          expr: |
+            (time() - max(image_spreader_last_run_timestamp_seconds{job="{{ $m.pushgatewayJob }}"})) > {{ int $m.prometheusRule.staleAfterSeconds }}
+            or max(image_spreader_last_run_success{job="{{ $m.pushgatewayJob }}"}) == 0
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: image-spreader has not completed a run recently
+            description: >-
+              No successful image-spreader run was pushed for {{ int $m.prometheusRule.staleAfterSeconds }}s
+              or the last run failed. Check the CronJob logs in namespace {{ .Release.Namespace }}.
+        - alert: ImageSpreaderImagesUnderReplicated
+          expr: max(image_spreader_images_still_under_replicated{job="{{ $m.pushgatewayJob }}"}) > 0 and max(image_spreader_dry_run{job="{{ $m.pushgatewayJob }}"}) == 0
+          for: {{ $m.prometheusRule.underReplicatedFor }}
+          labels:
+            severity: info
+          annotations:
+            summary: Some images stay below the minimum number of cached copies
+            description: >-
+              {{ "{{ $value }}" }} image(s) are still cached on fewer than
+              {{ .Values.spreader.replication.minCopies }} nodes. Look for "SKIP" lines in the
+              spreader logs (disk caps, zone throttling, ineligible nodes).
+{{- end }}
