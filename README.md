@@ -383,6 +383,7 @@ pointing to it:
 ```bash
 git clone https://github.com/Bangoes/Image-spreader.git
 cd Image-spreader
+helm repo add openkruise https://openkruise.github.io/charts/
 helm dependency build charts/image-spreader     # fetches Spegel + OpenKruise charts
 
 kubectl create namespace image-spreader
@@ -668,6 +669,7 @@ tag differs from the chart `appVersion`, `spreader.image.tag` (or
 ```bash
 go vet ./...
 go test ./...                                   # no network, no cluster
+helm repo add openkruise https://openkruise.github.io/charts/   # once
 helm dependency build charts/image-spreader
 helm lint --strict charts/image-spreader
 for f in examples/values-*.yaml; do helm template t charts/image-spreader -f "$f" >/dev/null; done

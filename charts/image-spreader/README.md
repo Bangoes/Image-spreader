@@ -10,6 +10,7 @@ peer after a reschedule. Copies are made with
 `discard_unpacked_layers = false`.
 
 ```bash
+helm repo add openkruise https://openkruise.github.io/charts/
 helm dependency build .
 helm upgrade --install image-spreader . -n image-spreader --create-namespace \
   --set spreader.disk.prometheus.url=http://prometheus.monitoring.svc:9090
