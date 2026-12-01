@@ -1,0 +1,24 @@
+{{- if and .Values.spreader.enabled (eq .Values.spreader.mode "continuous") }}
+{{- include "image-spreader.validate" . }}
+# Continuous mode: one long-running pod that watches pods, nodes and
+# ImagePullJobs and runs a pass after relevant changes.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+spec:
+  # Exactly one replica, never two at once: two spreaders would plan the same
+  # pulls concurrently (there is no leader election).
+  replicas: 1
+  strategy:
+    type: Recreate
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      {{- include "image-spreader.selectorLabels" . | nindent 6 }}
+  template:
+    {{- include "image-spreader.podTemplate" . | nindent 4 }}
+{{- end }}

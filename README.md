@@ -11,7 +11,7 @@ image-spreader is a Helm chart with three parts, each one optional:
 |---|---|---|
 | **Spegel** (subchart) | Stateless P2P OCI mirror. Each node shares the layers it already has with the other nodes, through containerd's native mirror configuration. | [spegel-org/spegel][Spegel] |
 | **OpenKruise** (subchart) | Provides `ImagePullJob`: *pull image X on node Y*. kruise-daemon pulls through the CRI, without starting a container, so it also works for distroless images. The pull goes through containerd, so it also goes through Spegel. | [openkruise/kruise][OpenKruise] |
-| **spreader** (this chart) | A CronJob (one small stdlib-only Python script) that decides **which image to copy to which node**, and creates the `ImagePullJob`s. | [`charts/image-spreader/files/spreader.py`](charts/image-spreader/files/spreader.py) |
+| **spreader** (this chart) | A small static Go binary (standard library only), run as a CronJob or as a long-running Deployment ([Run modes](#run-modes)), that decides **which image to copy to which node**, and creates the `ImagePullJob`s. | [`internal/spreader/`](internal/spreader/), [`cmd/image-spreader/`](cmd/image-spreader/) |
 
 ## Why
 
@@ -37,7 +37,7 @@ flowchart LR
       ipj[(ImagePullJob)]
     end
     prom[(Prometheus<br/>node-exporter)]
-    cron[spreader CronJob<br/>every 30 min]
+    cron[spreader<br/>CronJob every 30 min<br/>or continuous Deployment]
     pods --> cron
     nodes --> cron
     ni --> cron
@@ -84,6 +84,46 @@ Every run (by default every 30 minutes) does the following:
 5. **Action.** It creates an `ImagePullJob` with `selector.names: [node]`,
    `completionPolicy: Always`, `activeDeadlineSeconds` and
    `ttlSecondsAfterFinished`, so finished jobs are garbage collected.
+
+## Run modes
+
+`spreader.mode` chooses how passes are triggered. Both modes run the **same
+pass** (same inventory, placement and limits: `maxPullsPerRun`, one in-flight
+pull per node, `maxInflightPerZone`); only *when* it runs differs.
+
+| | `scheduled` (default) | `continuous` |
+|---|---|---|
+| Kubernetes object | CronJob | Deployment, 1 replica, `Recreate` |
+| When a pass runs | every `schedule` (`*/30 * * * *`) | `debounceSeconds` (10 s) after a relevant change, at most every `minIntervalSeconds` (60 s), and at least every `resyncSeconds` (15 min) |
+| Delay before a new single-copy image gets protected | up to one schedule period | ~10 s to 1 min |
+| Resources between passes | none (no pod) | one small pod, open watches on the API server |
+| Metrics | log line, optional Pushgateway | log line, `/metrics` (Service + optional ServiceMonitor), optional Pushgateway |
+| Extra RBAC | none | `watch` on pods, nodes and the spreader's ImagePullJobs |
+
+**What triggers a pass in continuous mode.** The spreader watches running
+pods, nodes and its own ImagePullJobs, and reduces every object to the fields
+a pass depends on: a pod's node and images; a node's readiness,
+schedulability, labels, taints and image list; a job's completion. Updates
+that change nothing else (status heartbeats, readiness probes, annotations)
+are ignored. A new ImagePullJob does not trigger a pass, its completion does
+(it frees a node and zone slot). Watches only *trigger* passes: every pass
+still lists everything from the API, so a missed event can delay a pass (at
+most `resyncSeconds`), never make it wrong.
+
+**Why exactly one replica, `Recreate`.** There is no leader election; two
+spreaders running at once could plan the same pulls. `Recreate` stops the old
+pod before starting the new one during upgrades.
+
+**Health.** `/readyz` is OK once the first pass has run. `/healthz` fails
+when no pass completed for `2 x resyncSeconds + minIntervalSeconds + 5 min`,
+and the kubelet restarts the pod.
+
+**Which one?** `scheduled` is the simplest and is enough for most clusters;
+lower `schedule` (e.g. `*/5 * * * *`) to react faster. Use `continuous` when
+images must be protected within a minute of a deployment, or when you prefer
+scraping `/metrics` to running a Pushgateway. On very large or very busy
+clusters (constant pod churn), raise `continuous.minIntervalSeconds`: each
+pass lists all running pods and nodes.
 
 ## Safety
 
@@ -306,9 +346,8 @@ See [`examples/values-eks.yaml`](examples/values-eks.yaml).
   short-lived. Nodes tainted `karpenter.sh/disrupted` or
   `ToBeDeletedByClusterAutoscaler` are skipped by default. Copies also add
   disk usage that Karpenter's consolidation does not know about.
-- **Spreader image.** `docker.io/library/python:<pinned>-alpine`. If your
-  nodes cannot reach Docker Hub, mirror it to ECR and set
-  `spreader.image.registry` / `repository`.
+- **Spreader image.** Push it to ECR ([Building the image](#building-the-image))
+  and set `spreader.image.registry` / `repository`.
 - **Disk metrics.** node-exporter from kube-prometheus-stack runs with
   `hostNetwork`, so `instance="<node IP>:9100"`. The spreader matches label
   values against node names **and node addresses**, with the port stripped.
@@ -335,12 +374,15 @@ been verified**. Test it in dry-run first, then with a single image.
 
 ## Install
 
-The chart is not published to a Helm repository yet. Install it from a clone
-of this repository:
+The chart is not published to a Helm repository yet, and the spreader image
+is not published to a registry either. Build and push the image first
+([Building the image](#building-the-image)), then install the chart from a
+clone of this repository with `spreader.image.registry` / `repository`
+pointing to it:
 
 ```bash
-git clone https://github.com/<org>/image-spreader.git
-cd image-spreader
+git clone https://github.com/Bangoes/Image-spreader.git
+cd Image-spreader
 helm dependency build charts/image-spreader     # fetches Spegel + OpenKruise charts
 
 kubectl create namespace image-spreader
@@ -385,19 +427,22 @@ The spreader auto-detects the ImagePullJob API version (`v1beta1`, else
 kubectl -n spegel get pods -o wide
 
 # 2. Run the spreader now and read its decisions
+#    scheduled mode:
 kubectl -n image-spreader create job --from=cronjob/image-spreader manual-1
 kubectl -n image-spreader logs -f job/manual-1
+#    continuous mode (a pass runs at startup, then on changes):
+kubectl -n image-spreader logs -f deploy/image-spreader
 ```
 
 Example output:
 
 ```text
 2026-01-01T10:00:02Z 212 images tracked, 41 below 2 copies, 0 pull(s) in flight, 9/9 nodes eligible; skipped: mutable-tag=7, digest-only=3, pull-secret=2, filtered=0
-2026-01-01T10:00:02Z [DRY-RUN] PULL docker.io/example/big-app:4.2.0 (1840 MiB, ~5.4 GiB on disk) -> node-b2 (already on ['node-a1'])
-2026-01-01T10:00:02Z [DRY-RUN] PULL ghcr.io/example/api:1.9.3 (420 MiB, ~1.2 GiB on disk) -> node-c1 (already on ['node-b1'])
-2026-01-01T10:00:02Z SKIP quay.io/example/huge:7 on ['node-a1']: no target satisfies the constraints {"disk-usage-cap": 6, "zone-busy": 2}
+2026-01-01T10:00:02Z [DRY-RUN] PULL docker.io/example/big-app:4.2.0 (1840 MiB, ~5.4 GiB on disk) -> node-b2 (already on [node-a1])
+2026-01-01T10:00:02Z [DRY-RUN] PULL ghcr.io/example/api:1.9.3 (420 MiB, ~1.2 GiB on disk) -> node-c1 (already on [node-b1])
+2026-01-01T10:00:02Z SKIP quay.io/example/huge:7 on [node-a1]: no target satisfies the constraints {"disk-usage-cap": 6, "zone-busy": 2}
 2026-01-01T10:00:02Z done: 2 pull(s) simulated, 39 image(s) still below 2 copies
-{"dryRun": true, "images_tracked": 212, ...}
+{"dryRun":true,"images_tracked":212,...}
 ```
 
 Check that:
@@ -428,7 +473,10 @@ validated by `values.schema.json`. The most important ones:
 | Key | Default | Description |
 |---|---|---|
 | `spreader.dryRun` | `true` | Only log decisions |
-| `spreader.schedule` | `*/30 * * * *` | CronJob schedule |
+| `spreader.mode` | `scheduled` | `scheduled` (CronJob) or `continuous` (Deployment), see [Run modes](#run-modes) |
+| `spreader.schedule` | `*/30 * * * *` | CronJob schedule (scheduled mode) |
+| `spreader.continuous.debounceSeconds` / `minIntervalSeconds` / `resyncSeconds` | `10` / `60` / `900` | Continuous mode pacing |
+| `spreader.continuous.serviceMonitor.enabled` | `false` | Scrape `/metrics` (continuous mode, prometheus-operator) |
 | `spreader.replication.minCopies` | `2` | Target number of nodes holding each image |
 | `spreader.replication.maxPullsPerRun` | `3` | New ImagePullJobs per run |
 | `spreader.replication.maxInflightPerZone` | `1` | In-flight pulls per throttle domain (plus a hard limit of 1 per node) |
@@ -436,7 +484,7 @@ validated by `values.schema.json`. The most important ones:
 | `spreader.replication.throttleLabel` | `""` | Label grouping nodes that share an uplink (defaults to `zoneLabel`) |
 | `spreader.replication.zonePreference` | `prefer` | `prefer` / `avoid` / `ignore` another zone for the next copy |
 | `spreader.images.skipTags` | `[latest]` | Never spread these tags |
-| `spreader.images.include` / `exclude` | `[]` | Python regexes on the normalized reference |
+| `spreader.images.include` / `exclude` | `[]` | Go (RE2) regexes on the normalized reference |
 | `spreader.images.pullSecretImages` | `skip` | `skip` or `podNamespace` |
 | `spreader.nodes.workerMaxUsage` | `0.75` | Max projected disk usage on workers |
 | `spreader.nodes.allowControlPlane` | `true` | Control-plane nodes may receive small images |
@@ -493,8 +541,8 @@ how your Argo CD version handles Helm `pre-delete` / `post-delete` hooks
 
 ## Metrics and dashboard
 
-The spreader is a short-lived Job, so there is nothing to scrape. It offers
-two ways to export metrics:
+In scheduled mode the spreader is a short-lived Job, so there is nothing to
+scrape; in continuous mode it serves `/metrics`. Three ways to export metrics:
 
 1. **Log summary (always on, no dependency).** The last line of every run is
    one JSON object (`"msg": "image-spreader summary"`) with `images_tracked`,
@@ -517,10 +565,19 @@ two ways to export metrics:
    | `image_spreader_dry_run` | 1 in dry-run |
    | `image_spreader_last_run_success` / `_last_run_timestamp_seconds` | Liveness |
 
-   Scrape the Pushgateway with `honor_labels: true`. With
-   `spreader.metrics.prometheusRule.enabled=true` the chart adds two alerts
-   (`ImageSpreaderNotRunning`, `ImageSpreaderImagesUnderReplicated`). This
-   requires the prometheus-operator CRDs.
+   Scrape the Pushgateway with `honor_labels: true`.
+3. **`/metrics` (continuous mode).** The same gauges, for the last pass
+   (the counts of the last *successful* pass, with
+   `image_spreader_last_run_success` reporting failures), plus
+   `image_spreader_runs_total{result}` and
+   `image_spreader_triggers_total{reason}` (`pods`, `nodes`,
+   `imagepulljobs`, `resync`). Set `spreader.continuous.serviceMonitor.enabled=true`
+   (prometheus-operator) or scrape the `image-spreader` Service on port `http`.
+
+With `spreader.metrics.prometheusRule.enabled=true` the chart adds two alerts
+(`ImageSpreaderNotRunning`, `ImageSpreaderImagesUnderReplicated`). They need
+the metrics in Prometheus: Pushgateway, or continuous mode with the
+ServiceMonitor. This requires the prometheus-operator CRDs.
 
 **Spegel metrics.** Set `spegel.serviceMonitor.enabled=true`
 (prometheus-operator), or annotate the pods for annotation-based scraping
@@ -576,21 +633,45 @@ helm uninstall image-spreader -n image-spreader
   when they are empty. Images already copied stay on the nodes until the
   kubelet garbage-collects them.
 
+## Building the image
+
+The spreader is a static Go binary (standard library only) in a distroless
+image, built from the [`Dockerfile`](Dockerfile):
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg VERSION=0.1.0 \
+  -t ghcr.io/bangoes/image-spreader:0.1.0 --push .
+```
+
+Then set `spreader.image.registry`, `spreader.image.repository` and, if the
+tag differs from the chart `appVersion`, `spreader.image.tag` (or
+`spreader.image.digest`).
+
 ## Development
 
 ```bash
-python3 -m py_compile charts/image-spreader/files/spreader.py
-python3 -m unittest discover -s tests -v        # no network, no cluster
+go vet ./...
+go test ./...                                   # no network, no cluster
 helm dependency build charts/image-spreader
 helm lint --strict charts/image-spreader
 for f in examples/values-*.yaml; do helm template t charts/image-spreader -f "$f" >/dev/null; done
 python3 hack/gen-dashboard.py                   # regenerate the Grafana dashboard
 ```
 
-The script uses only the Python standard library. It reads its configuration
-from `/app/config.json`, which is rendered from values (see `DEFAULTS` in
-`spreader.py` for the key mapping). `DRY_RUN=true|false` in the environment
-overrides it.
+Layout:
+
+| Path | Content |
+|---|---|
+| [`cmd/image-spreader/`](cmd/image-spreader/) | `main`: load config, run one pass, log the summary, push metrics |
+| [`internal/spreader/plan.go`](internal/spreader/plan.go) | Pure placement logic (`Plan`), no I/O |
+| [`internal/spreader/run.go`](internal/spreader/run.go) | One pass against the API: inventory, disk usage, ImagePullJob creation |
+| [`internal/spreader/continuous.go`](internal/spreader/continuous.go) | Continuous mode: watches, debounce, resync, `/metrics` `/healthz` `/readyz` |
+| [`internal/spreader/config.go`](internal/spreader/config.go) | Configuration and defaults |
+
+The binary reads its configuration from `$CONFIG_FILE` (`/app/config.json`),
+which the chart renders from values; the JSON keys are the tags of `Config`
+in `config.go`. `DRY_RUN=true|false` in the environment overrides it.
 
 ## Credits
 

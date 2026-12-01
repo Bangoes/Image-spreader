@@ -3,7 +3,7 @@ image-spreader {{ .Chart.Version }} installed as release "{{ .Release.Name }}" i
 Components:
   Spegel (P2P mirror) ....... {{ if .Values.spegel.enabled }}enabled, namespace {{ .Values.spegel.namespaceOverride | default .Release.Namespace }}{{ else }}disabled (bring your own){{ end }}
   OpenKruise ................ {{ if .Values.kruise.enabled }}enabled, namespace {{ .Values.kruise.installation.namespace }}, featureGates={{ .Values.kruise.featureGates }}{{ else }}disabled (bring your own, ImagePullJobGate=true required){{ end }}
-  Spreader CronJob .......... {{ if .Values.spreader.enabled }}enabled, schedule "{{ .Values.spreader.schedule }}", dryRun={{ .Values.spreader.dryRun }}, minCopies={{ .Values.spreader.replication.minCopies }}{{ else }}disabled{{ end }}
+  Spreader .................. {{ if .Values.spreader.enabled }}{{ if eq .Values.spreader.mode "continuous" }}continuous (Deployment), min interval {{ .Values.spreader.continuous.minIntervalSeconds }}s, resync {{ .Values.spreader.continuous.resyncSeconds }}s{{ else }}scheduled (CronJob), schedule "{{ .Values.spreader.schedule }}"{{ end }}, dryRun={{ .Values.spreader.dryRun }}, minCopies={{ .Values.spreader.replication.minCopies }}{{ else }}disabled{{ end }}
 {{- if .Values.spreader.enabled }}
   Disk usage source ......... {{ .Values.spreader.disk.source }}{{ if eq .Values.spreader.disk.source "prometheus" }} ({{ .Values.spreader.disk.prometheus.url | default "URL NOT SET: disk checks skipped in dry-run" }}){{ end }}
 {{- end }}
@@ -29,10 +29,16 @@ access to the kubelet API of every node (including exec into any pod).
 
 {{- if .Values.spreader.enabled }}
 
+{{- if eq .Values.spreader.mode "continuous" }}
+2. Read the decisions (a pass runs at startup, then after relevant changes):
+
+   kubectl -n {{ .Release.Namespace }} logs -f deploy/{{ include "image-spreader.fullname" . }}
+{{- else }}
 2. Trigger a run now instead of waiting for the schedule, and read the decisions:
 
    kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "image-spreader.fullname" . }} {{ include "image-spreader.fullname" . }}-manual
    kubectl -n {{ .Release.Namespace }} logs -f job/{{ include "image-spreader.fullname" . }}-manual
+{{- end }}
 
    Lines starting with "[DRY-RUN] PULL" are the pulls that WOULD be created.
    "SKIP" lines explain why an image cannot be placed (disk caps, zone throttling...).

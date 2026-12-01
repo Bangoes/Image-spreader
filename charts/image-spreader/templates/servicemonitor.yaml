@@ -1,0 +1,21 @@
+{{- $c := .Values.spreader.continuous }}
+{{- if and .Values.spreader.enabled (eq .Values.spreader.mode "continuous") $c.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+    {{- with $c.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "image-spreader.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ $c.serviceMonitor.interval }}
+{{- end }}

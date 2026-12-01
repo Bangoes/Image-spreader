@@ -1,0 +1,18 @@
+{{- if and .Values.spreader.enabled (eq .Values.spreader.mode "continuous") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "image-spreader.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "image-spreader.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "image-spreader.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.spreader.continuous.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

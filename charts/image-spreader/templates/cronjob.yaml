@@ -1,11 +1,7 @@
-{{- if .Values.spreader.enabled }}
+{{- if and .Values.spreader.enabled (eq .Values.spreader.mode "scheduled") }}
+{{- include "image-spreader.validate" . }}
 {{- $s := .Values.spreader }}
-{{- if and (not $s.dryRun) (eq $s.disk.source "prometheus") (empty $s.disk.prometheus.url) }}
-{{- fail "spreader.dryRun=false requires spreader.disk.prometheus.url (or spreader.disk.source=none|kubelet-summary)" }}
-{{- end }}
-{{- if not (has $s.disk.source (list "prometheus" "none" "kubelet-summary")) }}
-{{- fail "spreader.disk.source must be one of: prometheus, none, kubelet-summary" }}
-{{- end }}
+# Scheduled mode: one pass per Job, then the pod exits.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -31,82 +27,5 @@ spec:
       backoffLimit: {{ $s.backoffLimit }}
       activeDeadlineSeconds: {{ $s.activeDeadlineSeconds }}
       template:
-        metadata:
-          labels:
-            {{- include "image-spreader.selectorLabels" . | nindent 12 }}
-            {{- with $s.podLabels }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
-          annotations:
-            checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-            {{- with $s.podAnnotations }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
-        spec:
-          restartPolicy: Never
-          serviceAccountName: {{ include "image-spreader.serviceAccountName" . }}
-          {{- with $s.priorityClassName }}
-          priorityClassName: {{ . }}
-          {{- end }}
-          {{- with $s.imagePullSecrets }}
-          imagePullSecrets:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-          securityContext:
-            {{- toYaml $s.podSecurityContext | nindent 12 }}
-          containers:
-            - name: spreader
-              image: {{ include "image-spreader.image" . | quote }}
-              imagePullPolicy: {{ $s.image.pullPolicy }}
-              command: ["python3", "-I", "/app/spreader.py"]
-              env:
-                - name: CONFIG_FILE
-                  value: /app/config.json
-                - name: POD_NAMESPACE
-                  valueFrom:
-                    fieldRef:
-                      fieldPath: metadata.namespace
-                - name: PYTHONDONTWRITEBYTECODE
-                  value: "1"
-                - name: PYTHONUNBUFFERED
-                  value: "1"
-                {{- if $s.disk.prometheus.bearerTokenSecret.name }}
-                - name: PROMETHEUS_BEARER_TOKEN
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ $s.disk.prometheus.bearerTokenSecret.name }}
-                      key: {{ $s.disk.prometheus.bearerTokenSecret.key }}
-                {{- end }}
-                {{- with $s.extraEnv }}
-                {{- toYaml . | nindent 16 }}
-                {{- end }}
-              securityContext:
-                {{- toYaml $s.securityContext | nindent 16 }}
-              resources:
-                {{- toYaml $s.resources | nindent 16 }}
-              volumeMounts:
-                - name: app
-                  mountPath: /app
-                  readOnly: true
-                - name: tmp
-                  mountPath: /tmp
-          volumes:
-            - name: app
-              configMap:
-                name: {{ include "image-spreader.fullname" . }}
-            - name: tmp
-              emptyDir:
-                sizeLimit: 16Mi
-          {{- with $s.nodeSelector }}
-          nodeSelector:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-          {{- with $s.tolerations }}
-          tolerations:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-          {{- with $s.affinity }}
-          affinity:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+        {{- include "image-spreader.podTemplate" . | nindent 8 }}
 {{- end }}

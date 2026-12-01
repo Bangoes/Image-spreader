@@ -73,10 +73,10 @@ kruiseCredentialProvider:
 
 spreader:
   dryRun: true
-  # If Docker Hub is rate limited / blocked, mirror the python image to ECR:
+  # Push the spreader image to ECR (see README "Building the image"):
   # image:
   #   registry: 123456789012.dkr.ecr.eu-west-1.amazonaws.com
-  #   repository: mirror/python
+  #   repository: image-spreader
   replication:
     minCopies: 2
     # topology.kubernetes.io/zone = Availability Zone on EKS.

@@ -10,8 +10,9 @@ All notable changes to this project are documented here. The format follows
 
 - Umbrella chart `image-spreader` with optional dependencies
   Spegel 0.8.2 (`spegel.enabled`) and OpenKruise 1.9.3 (`kruise.enabled`).
-- Spreader CronJob (stdlib-only Python) that keeps every image of running
-  pods on at least `minCopies` nodes through OpenKruise `ImagePullJob`s:
+- Spreader CronJob (static Go binary, standard library only, distroless
+  image built from the `Dockerfile`) that keeps every image of running pods
+  on at least `minCopies` nodes through OpenKruise `ImagePullJob`s:
   - inventory from running pods; skips DaemonSet/static pods, mutable tags,
     digest-only references, pull-secret images (configurable), regex and
     namespace filters;
@@ -25,9 +26,16 @@ All notable changes to this project are documented here. The format follows
   - disk usage from Prometheus node-exporter (node matched by name or
     address, mountpoint fallback list), `none`, or opt-in `kubelet-summary`;
   - ImagePullJob API version auto-detection (`v1beta1` / `v1alpha1`);
+  - image include/exclude filters are Go (RE2) regular expressions,
+    validated at startup;
   - `dryRun: true` by default.
-- Metrics: JSON summary log line, optional Pushgateway, optional
-  PrometheusRule.
+- Two run modes (`spreader.mode`): `scheduled` (CronJob, default) and
+  `continuous` (single-replica Deployment that watches pods, nodes and its
+  ImagePullJobs, runs a pass after relevant changes with debounce, minimum
+  interval and periodic resync, and serves `/metrics`, `/healthz`, `/readyz`;
+  optional ServiceMonitor).
+- Metrics: JSON summary log line, optional Pushgateway, `/metrics` in
+  continuous mode, optional PrometheusRule.
 - Grafana dashboard (Spegel P2P efficiency + replication status) with a
   data source variable.
 - Namespaces for Spegel and OpenKruise with the `privileged` Pod Security

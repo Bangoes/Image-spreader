@@ -41,6 +41,18 @@ spreader:
   # reviewed the logs (kubectl logs -n <ns> job/<latest job>).
   dryRun: true
 
+  # How the spreader runs (see README "Run modes"):
+  #   scheduled  - CronJob: one pass every `schedule`, the pod exits in
+  #                between. Simplest; reacts within one schedule period.
+  #   continuous - Deployment (1 replica): watches pods, nodes and
+  #                ImagePullJobs and runs a pass a few seconds after a relevant
+  #                change, plus every `continuous.resyncSeconds`. Serves
+  #                /metrics (scrape it instead of using a Pushgateway).
+  # Both modes run the same pass with the same limits (maxPullsPerRun,
+  # per-node and per-zone in-flight caps).
+  mode: scheduled
+
+  # --- scheduled mode only ----------------------------------------------------
   # Cron expression. Every run creates at most `maxPullsPerRun` pulls, so the
   # time to converge is roughly (images below minCopies / maxPullsPerRun) runs.
   schedule: "*/30 * * * *"
@@ -54,6 +66,25 @@ spreader:
   # Applies to the spreader Job itself (not to the image pulls).
   activeDeadlineSeconds: 300
   backoffLimit: 0
+
+  # --- continuous mode only ---------------------------------------------------
+  continuous:
+    # Wait this long after a change before running a pass, so that a burst of
+    # changes (a rollout, a node joining) gives a single pass.
+    debounceSeconds: 10
+    # Minimum delay between the starts of two passes. Bounds the API server
+    # load: each pass lists all running pods and nodes.
+    minIntervalSeconds: 60
+    # Run a pass at least this often even without changes (disk usage is not
+    # watched). Must be >= minIntervalSeconds.
+    resyncSeconds: 900
+    # Port of /metrics, /healthz and /readyz.
+    port: 8080
+    # ServiceMonitor (prometheus-operator CRD) scraping /metrics.
+    serviceMonitor:
+      enabled: false
+      interval: 30s
+      labels: {}
 
   replication:
     # Minimum number of nodes that must hold each image.
@@ -80,8 +111,9 @@ spreader:
     # Tags that are never spread. Mutable tags must not be resolved through a
     # P2P mirror (see spegel.spegel.registryFilters below).
     skipTags: ["latest"]
-    # Python regular expressions matched (re.search) against the normalized
-    # reference, e.g. "docker.io/library/nginx:1.27".
+    # Go (RE2) regular expressions, matched unanchored against the normalized
+    # reference, e.g. "docker.io/library/nginx:1.27". No lookarounds or
+    # backreferences; an invalid pattern makes every run fail.
     include: []
     exclude: []
     excludeNamespaces: []
@@ -190,7 +222,9 @@ spreader:
     pushgatewayJob: image-spreader
     # Extra grouping labels in the push URL, e.g. {cluster: prod-eu}.
     groupingLabels: {}
-    # PrometheusRule (prometheus-operator CRD). Only useful with a Pushgateway.
+    # PrometheusRule (prometheus-operator CRD). Needs the metrics in
+    # Prometheus: Pushgateway (scheduled mode) or
+    # continuous.serviceMonitor.enabled (continuous mode).
     prometheusRule:
       enabled: false
       labels: {}
@@ -199,10 +233,14 @@ spreader:
       # Alert when images stay below minCopies for this long.
       underReplicatedFor: 6h
 
+  # Static Go binary on distroless, built from the Dockerfile at the
+  # repository root (https://github.com/Bangoes/Image-spreader). Point
+  # registry/repository to your mirror if nodes cannot reach ghcr.io.
   image:
-    registry: docker.io
-    repository: library/python
-    tag: 3.13.18-alpine
+    registry: ghcr.io
+    repository: bangoes/image-spreader
+    # "" = the chart appVersion.
+    tag: ""
     # Optional, takes precedence over the tag when set (sha256:...).
     digest: ""
     pullPolicy: IfNotPresent

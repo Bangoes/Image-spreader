@@ -11,3 +11,7 @@ __pycache__/
 .vscode/
 *.swp
 .DS_Store
+
+# Go
+/bin/
+/image-spreader

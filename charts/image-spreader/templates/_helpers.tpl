@@ -52,17 +52,23 @@ app.kubernetes.io/part-of: image-spreader
 {{- if $i.digest -}}
 {{- printf "%s@%s" $repo $i.digest -}}
 {{- else -}}
-{{- printf "%s:%s" $repo $i.tag -}}
+{{- printf "%s:%s" $repo (default .Chart.AppVersion $i.tag) -}}
 {{- end -}}
 {{- end -}}
 
 {{/*
-Spreader configuration, rendered as JSON and read by files/spreader.py.
-Keys mirror DEFAULTS in spreader.py.
+Spreader configuration, rendered as JSON and read by the Go binary (internal/spreader/config.go).
+Keys mirror the JSON tags of Config in internal/spreader/config.go.
 */}}
 {{- define "image-spreader.config" -}}
 {{- $s := .Values.spreader -}}
 {{- $cfg := dict
+  "mode" $s.mode
+  "continuous" (dict
+      "debounceSeconds" (int $s.continuous.debounceSeconds)
+      "minIntervalSeconds" (int $s.continuous.minIntervalSeconds)
+      "resyncSeconds" (int $s.continuous.resyncSeconds)
+      "listenAddress" (printf ":%d" (int $s.continuous.port)))
   "dryRun" $s.dryRun
   "minCopies" (int $s.replication.minCopies)
   "maxPullsPerRun" (int $s.replication.maxPullsPerRun)
@@ -134,4 +140,115 @@ metadata:
     # managed by this release. Remove this annotation to let `helm uninstall`
     # delete the namespace.
     helm.sh/resource-policy: keep
+{{- end -}}
+
+{{/* Fails on inconsistent spreader values. */}}
+{{- define "image-spreader.validate" -}}
+{{- $s := .Values.spreader -}}
+{{- if not (has $s.mode (list "scheduled" "continuous")) }}
+{{- fail "spreader.mode must be one of: scheduled, continuous" }}
+{{- end }}
+{{- if and (not $s.dryRun) (eq $s.disk.source "prometheus") (empty $s.disk.prometheus.url) }}
+{{- fail "spreader.dryRun=false requires spreader.disk.prometheus.url (or spreader.disk.source=none|kubelet-summary)" }}
+{{- end }}
+{{- if not (has $s.disk.source (list "prometheus" "none" "kubelet-summary")) }}
+{{- fail "spreader.disk.source must be one of: prometheus, none, kubelet-summary" }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Spreader pod template, shared by the CronJob (scheduled mode) and the
+Deployment (continuous mode).
+*/}}
+{{- define "image-spreader.podTemplate" -}}
+{{- $s := .Values.spreader -}}
+{{- $continuous := eq $s.mode "continuous" -}}
+metadata:
+  labels:
+    {{- include "image-spreader.selectorLabels" . | nindent 4 }}
+    {{- with $s.podLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    {{- with $s.podAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- if not $continuous }}
+  restartPolicy: Never
+  {{- end }}
+  serviceAccountName: {{ include "image-spreader.serviceAccountName" . }}
+  {{- with $s.priorityClassName }}
+  priorityClassName: {{ . }}
+  {{- end }}
+  {{- with $s.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    {{- toYaml $s.podSecurityContext | nindent 4 }}
+  containers:
+    - name: spreader
+      image: {{ include "image-spreader.image" . | quote }}
+      imagePullPolicy: {{ $s.image.pullPolicy }}
+      command: ["/image-spreader"]
+      env:
+        - name: CONFIG_FILE
+          value: /app/config.json
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        {{- if $s.disk.prometheus.bearerTokenSecret.name }}
+        - name: PROMETHEUS_BEARER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s.disk.prometheus.bearerTokenSecret.name }}
+              key: {{ $s.disk.prometheus.bearerTokenSecret.key }}
+        {{- end }}
+        {{- with $s.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if $continuous }}
+      ports:
+        - name: http
+          containerPort: {{ $s.continuous.port }}
+          protocol: TCP
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: http
+        periodSeconds: 30
+        failureThreshold: 3
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: http
+        periodSeconds: 10
+      {{- end }}
+      securityContext:
+        {{- toYaml $s.securityContext | nindent 8 }}
+      resources:
+        {{- toYaml $s.resources | nindent 8 }}
+      volumeMounts:
+        - name: app
+          mountPath: /app
+          readOnly: true
+  volumes:
+    - name: app
+      configMap:
+        name: {{ include "image-spreader.fullname" . }}
+  {{- with $s.nodeSelector }}
+  nodeSelector:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $s.tolerations }}
+  tolerations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $s.affinity }}
+  affinity:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end -}}

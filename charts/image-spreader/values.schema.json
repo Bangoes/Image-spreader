@@ -86,6 +86,54 @@
         "dryRun": {
           "type": "boolean"
         },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "scheduled",
+            "continuous"
+          ]
+        },
+        "continuous": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "debounceSeconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minIntervalSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "resyncSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "serviceMonitor": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "interval": {
+                  "type": "string"
+                },
+                "labels": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
         "schedule": {
           "type": "string",
           "minLength": 9

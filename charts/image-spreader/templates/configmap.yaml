@@ -7,8 +7,6 @@ metadata:
   labels:
     {{- include "image-spreader.labels" . | nindent 4 }}
 data:
-  spreader.py: |
-{{ .Files.Get "files/spreader.py" | indent 4 }}
   config.json: |
 {{ include "image-spreader.config" . | indent 4 }}
 {{- end }}

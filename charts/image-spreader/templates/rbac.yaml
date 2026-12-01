@@ -1,5 +1,7 @@
 {{- if and .Values.spreader.enabled .Values.spreader.rbac.create }}
 {{- $podNs := eq .Values.spreader.images.pullSecretImages "podNamespace" }}
+{{- /* continuous mode watches what it lists */ -}}
+{{- $read := ternary (list "get" "list" "watch") (list "get" "list") (eq .Values.spreader.mode "continuous") }}
 # Cluster-wide READ-ONLY inventory. Deliberately no `nodes/proxy` unless
 # spreader.disk.source=kubelet-summary (it grants kubelet API access, exec included).
 apiVersion: rbac.authorization.k8s.io/v1
@@ -11,7 +13,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods", "nodes"]
-    verbs: ["get", "list"]
+    verbs: {{ toJson $read }}
   - apiGroups: ["apps.kruise.io"]
     resources: ["nodeimages"]
     verbs: ["get", "list"]
@@ -26,7 +28,7 @@ rules:
   # that owns the imagePullSecrets.
   - apiGroups: ["apps.kruise.io"]
     resources: ["imagepulljobs"]
-    verbs: ["get", "list", "create", "delete"]
+    verbs: {{ toJson (concat $read (list "create" "delete")) }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -56,7 +58,7 @@ metadata:
 rules:
   - apiGroups: ["apps.kruise.io"]
     resources: ["imagepulljobs"]
-    verbs: ["get", "list", "create", "delete"]
+    verbs: {{ toJson (concat $read (list "create" "delete")) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
