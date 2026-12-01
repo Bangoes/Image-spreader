@@ -111,6 +111,11 @@ spreader:
       type: virtual-kubelet
     # If set, only nodes matching ALL of these labels are targets/holders.
     includeLabels: {}
+    # Nodes matching ANY of these labels never RECEIVE a copy, but copies they
+    # already have still count (Spegel keeps serving from them). Use it for
+    # nodes whose disk or link can't absorb large pulls (see README "Safety").
+    # Example: {topology.kubernetes.io/zone: hypervisor-3}
+    excludeTargetLabels: {}
     # Nodes carrying any of these taint keys are never targets and do not count
     # as holders (they are being drained / removed).
     excludeTaints:

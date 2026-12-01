@@ -229,6 +229,18 @@ class TestTargetSelection(unittest.TestCase):
         target, _ = sp.choose_target({"a"}, GIB, t, set(), {}, c)
         self.assertEqual(target, "f")
 
+    def test_exclude_target_labels_keeps_holder(self):
+        self.nodes = [node("weak", "z1", labels={"slow-disk": "true"}), node("b", "z2"), node("c", "z3")]
+        disk = {n: (0, 100 * GIB) for n in ("weak", "b", "c")}
+        self.kn = {"weak", "b", "c"}
+        c = cfg(excludeTargetNodeLabels={"slow-disk": "true"})
+        t = self.table(c, disk)
+        self.assertTrue(t["weak"]["peer"])           # still counts as a copy
+        self.assertFalse(t["weak"]["eligible"])      # never a target
+        self.assertEqual(t["weak"]["why"], "excluded-as-target")
+        target, _ = sp.choose_target({"b"}, GIB, t, set(), {}, c)
+        self.assertEqual(target, "c")
+
     def test_no_disk_source(self):
         c = cfg(diskSource="none")
         t = self.table(c, disk={})

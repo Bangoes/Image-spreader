@@ -77,6 +77,7 @@ Keys mirror DEFAULTS in spreader.py.
   "workerMaxUsage" $s.nodes.workerMaxUsage
   "excludeNodeLabels" ($s.nodes.excludeLabels | default dict)
   "includeNodeLabels" ($s.nodes.includeLabels | default dict)
+  "excludeTargetNodeLabels" ($s.nodes.excludeTargetLabels | default dict)
   "excludeNodeTaints" ($s.nodes.excludeTaints | default list)
   "minNodeAgeMinutes" $s.nodes.minNodeAgeMinutes
   "requireKruiseDaemon" $s.nodes.requireKruiseDaemon

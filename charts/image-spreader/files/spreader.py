@@ -64,6 +64,9 @@ DEFAULTS = {
         "type": "virtual-kubelet",
     },
     "includeNodeLabels": {},
+    # {label: value}: never a TARGET, but copies already there still count
+    # (Spegel keeps serving them). For nodes whose disk/link can't take pulls.
+    "excludeTargetNodeLabels": {},
     "excludeNodeTaints": [
         "karpenter.sh/disrupted",
         "ToBeDeletedByClusterAutoscaler",
@@ -312,6 +315,8 @@ def build_node_table(nodes, disk, cfg, kruise_nodes=None, now=None):
             info["why"] = "excluded-by-label"
         elif tainted:
             info["why"] = "excluded-by-taint"
+        elif cfg.get("excludeTargetNodeLabels") and labels_any(labels, cfg["excludeTargetNodeLabels"]):
+            info["why"] = "excluded-as-target"
         elif cfg["minNodeAgeMinutes"] and created and now - created < cfg["minNodeAgeMinutes"] * 60:
             info["why"] = "too-young"
         elif info["control_plane"] and not cfg["allowControlPlane"]:

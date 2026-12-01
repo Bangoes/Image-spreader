@@ -96,26 +96,44 @@ Run it for a few cycles, read the logs, and check that the targets, sizes and
 disk projections make sense for your cluster. Only then switch to
 `dryRun: false` ([procedure below](#from-dry-run-to-live)).
 
-### Pulls saturate links: conservative defaults and per-zone throttling
+### Pulls hit node disks hard: conservative defaults and per-zone throttling
 
 This is a real incident from the cluster where this tool was first built.
-Two large pulls, about 2 GB and 500 MB, ran **in parallel** to two nodes that
-were VMs on the **same physical host**. That host had a slow uplink. The
-pulls saturated it, the Kubernetes API server VIP became unreachable, and
-containerd went down on one of the nodes for about 3 minutes.
+Two large pulls, about 2 GB and 500 MB compressed, ran **in parallel** to two
+nodes that were VMs on the **same physical host**. The images came over the
+LAN through Spegel, at only ~6 MB/s, so the network was never the problem.
+The **host's shared physical disk** was: unpacking ~6 GB pushed I/O wait to
+94% on **both** VMs while writing only ~12 MB/s. On the worker, containerd
+stopped answering (`CreateContainerError: context deadline exceeded`) for about
+20 minutes. On the control-plane VM, etcd stalled on the same disk and the API
+server VIP was briefly unreachable.
 
-As a result:
+Lessons, and the defaults that follow from them:
 
+- A pull costs **disk write I/O** about 3x the compressed image size
+  (unpacking), on top of network. A node whose disk can't absorb that will stall
+  the container runtime for every pod on it, not just the pull.
+- Watch out for nodes that share a disk, especially when one of them runs etcd.
+  Before going live, check `node_cpu_seconds_total{mode="iowait"}` on your
+  nodes during a large pull.
+- **Exclude weak nodes as targets** with `spreader.nodes.excludeTargetLabels`.
+  Those nodes still count as copies, so Spegel can still serve from them; they
+  just never receive new pulls. (`nodes.excludeLabels` is different: it removes
+  nodes entirely, they don't count as copies either.)
 - There is **at most one in-flight pull per zone** (`maxInflightPerZone: 1`).
-  On-prem, give nodes that share an uplink (same hypervisor, rack or site)
-  the same `topology.kubernetes.io/zone` label, or set a dedicated
+  On-prem, give nodes that share a disk or an uplink (same hypervisor, rack or
+  site) the same `topology.kubernetes.io/zone` label, or set a dedicated
   `replication.throttleLabel`.
 - There is at most one in-flight pull per node, and at most 3 new pulls per run.
-- Pulls are large on purpose (largest images first). If your nodes have small
-  links, lower `maxPullsPerRun` and consider `pullJob.timeoutSeconds`.
+- Pulls are large on purpose (largest images first). On slow disks or links,
+  lower `maxPullsPerRun` and consider `pullJob.timeoutSeconds`.
+- If kruise-manager is down when you delete an ImagePullJob, the entry stays
+  in that node's `NodeImage` spec and kruise-daemon **keeps pulling**. To really
+  cancel it, remove `/spec/images/<repo>` from the `NodeImage` once the kruise
+  webhook is back. Keep kruise-manager off the nodes you consider weak.
 
-On clouds with real availability zones you can relax this; see
-`examples/values-eks.yaml`.
+On clouds with real availability zones and dedicated volumes you can relax
+this; see `examples/values-eks.yaml`.
 
 ### Disk usage and kubelet image garbage collection
 
@@ -424,6 +442,7 @@ validated by `values.schema.json`. The most important ones:
 | `spreader.nodes.allowControlPlane` | `true` | Control-plane nodes may receive small images |
 | `spreader.nodes.controlPlaneMaxImageMB` / `controlPlaneMaxUsage` | `700` / `0.65` | Control-plane limits |
 | `spreader.nodes.excludeLabels` | Fargate, virtual-kubelet | Never targets, never counted as holders |
+| `spreader.nodes.excludeTargetLabels` | `{}` | Never targets, but still counted as holders (weak disk/link nodes) |
 | `spreader.nodes.excludeTaints` | Karpenter / CA deletion taints | Same, by taint key |
 | `spreader.nodes.minNodeAgeMinutes` | `0` | Skip young nodes (autoscaling) |
 | `spreader.disk.source` | `prometheus` | `prometheus` / `none` / `kubelet-summary` (needs `nodes/proxy`) |

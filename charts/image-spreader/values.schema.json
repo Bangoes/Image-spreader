@@ -232,6 +232,12 @@
                 "type": "string"
               }
             },
+            "excludeTargetLabels": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
             "excludeTaints": {
               "type": "array",
               "items": {
