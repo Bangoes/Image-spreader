@@ -635,7 +635,22 @@ helm uninstall image-spreader -n image-spreader
 
 ## Building the image
 
-The spreader is a static Go binary (standard library only) in a distroless
+**CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the Go
+tests and the Helm checks on every push and pull request, then builds the
+image for `linux/amd64` and `linux/arm64`:
+
+| Event | Image pushed to `ghcr.io/bangoes/image-spreader` |
+|---|---|
+| pull request | built, not pushed |
+| push to `main` | `:main`, `:sha-<short>` |
+| tag `vX.Y.Z` | `:X.Y.Z`, `:X.Y` (the tag must equal the chart `appVersion`) |
+
+To release, bump `version` / `appVersion` in `Chart.yaml`, then
+`git tag vX.Y.Z && git push origin vX.Y.Z`. GHCR creates the package as
+**private** on the first push: make it public (package settings on GitHub)
+so that nodes can pull it without `imagePullSecrets`.
+
+To build by hand: the spreader is a static Go binary (standard library only) in a distroless
 image, built from the [`Dockerfile`](Dockerfile):
 
 ```bash
