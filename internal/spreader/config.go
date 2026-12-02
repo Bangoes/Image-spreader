@@ -112,7 +112,11 @@ type MetricsConfig struct {
 
 // LabelSelector is a {label: value} map. Values may be any JSON scalar in
 // the rendered config (Helm values such as `true` or `1`); they are compared
-// as strings. null means "label exists", like "".
+// as strings. A null value means "label exists", like "".
+//
+// A selector in the config file REPLACES the default one (encoding/json
+// would otherwise merge the keys into the default map, so `{}` could not
+// remove the default exclusions).
 type LabelSelector map[string]string
 
 func (l *LabelSelector) UnmarshalJSON(b []byte) error {
@@ -120,9 +124,7 @@ func (l *LabelSelector) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
-	if *l == nil {
-		*l = LabelSelector{}
-	}
+	*l = LabelSelector{}
 	for k, v := range raw {
 		switch x := v.(type) {
 		case nil:

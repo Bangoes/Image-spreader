@@ -744,7 +744,7 @@
     {
       "id": 16,
       "type": "row",
-      "title": "Image replication (image-spreader, requires the Pushgateway)",
+      "title": "Image replication (image-spreader: Pushgateway or continuous-mode /metrics)",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -884,7 +884,7 @@
         "x": 9,
         "y": 32
       },
-      "description": "Under-replicated images for which no node satisfied the constraints (disk caps, zone throttling, ineligible nodes). See SKIP lines in the logs.",
+      "description": "Under-replicated images for which no node could take a copy in the last run. Includes images only waiting for a free slot (node-busy / zone-busy: they are placed by a later run) as well as blocked ones (disk caps, excluded or ineligible nodes). The SKIP lines of the logs give the reasons.",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1167,7 +1167,7 @@
         "x": 0,
         "y": 37
       },
-      "description": "",
+      "description": "Gauges of the LAST run: in continuous mode they keep their value between passes.",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1225,6 +1225,173 @@
           "refId": "D",
           "expr": "max(image_spreader_pulls_inflight)",
           "legendFormat": "pulls in flight"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "row",
+      "title": "image-spreader passes",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "panels": []
+    },
+    {
+      "id": 25,
+      "title": "Passes by result (continuous mode)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 46
+      },
+      "description": "Passes run by the continuous-mode Deployment (image_spreader_runs_total). No data in scheduled mode: use 'Time since last run' and 'Last run' above.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (result) (increase(image_spreader_runs_total[$__interval]))",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "title": "What triggered passes (continuous mode)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 46
+      },
+      "description": "Relevant changes seen by the watches (pods, nodes, imagepulljobs) and periodic resyncs. Several changes within debounceSeconds / minIntervalSeconds give a single pass, so this is higher than the number of passes. The startup of the pod counts every existing object once.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "sum by (reason) (increase(image_spreader_triggers_total[$__interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "title": "Skipped image references (last run)",
+      "type": "bargauge",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 46
+      },
+      "description": "Image references of running pods that are never spread, by reason: mutable-tag (:latest or untagged), digest-only, pull-secret (pullSecretImages=skip), filtered (include/exclude/excludeNamespaces).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "expr": "max by (reason) (image_spreader_images_skipped)",
+          "legendFormat": "{{reason}}",
+          "instant": true
         }
       ]
     }

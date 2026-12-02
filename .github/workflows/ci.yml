@@ -36,6 +36,10 @@ jobs:
           fi
       - run: go vet ./...
       - run: go test -race -count=1 -cover ./...
+      # Known vulnerabilities in the Go standard library / modules actually
+      # reachable from our code.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   helm:
     name: Helm chart

@@ -233,6 +233,17 @@ policy ([k3s docs][k3s-mirror]).
   `nodes/proxy get`, which gives access to the kubelet API of every node,
   including exec into any pod ([kubelet authz][kubelet-authz]). Only use it if
   you accept that.
+- **Reading pods means reading their specs, environment included.** `list
+  pods` cluster-wide returns every pod spec, including literal `env` values.
+  Kubernetes RBAC cannot restrict a read to some fields. A secret written
+  directly in a pod's environment (instead of `valueFrom.secretKeyRef`) is
+  therefore readable by the spreader's ServiceAccount, as by any controller
+  that lists pods. The spreader only uses node names and image references and
+  never logs or stores anything else. In **continuous mode** this access is
+  held by a long-running pod with a permanently mounted token (rotated by the
+  kubelet), instead of a short-lived Job. Mitigations: keep secrets in
+  Secrets, keep the release namespace `restricted`, and do not grant other
+  workloads access to the spreader's ServiceAccount token.
 - **`pullSecretImages: podNamespace`** grants cluster-wide create and delete on
   ImagePullJobs, because jobs must live next to the secrets they reference
   ([OpenKruise docs][kruise-ipj]).
@@ -656,8 +667,8 @@ image, built from the [`Dockerfile`](Dockerfile):
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=0.1.0 \
-  -t ghcr.io/bangoes/image-spreader:0.1.0 --push .
+  --build-arg VERSION=0.1.1 \
+  -t ghcr.io/bangoes/image-spreader:0.1.1 --push .
 ```
 
 Then set `spreader.image.registry`, `spreader.image.repository` and, if the

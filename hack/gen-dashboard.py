@@ -140,7 +140,9 @@ panels = [
        [target(f'sum by (pod) (container_memory_working_set_bytes{{{NS},container="registry"}})', "{{pod}}")],
        gp(16, 24, 8, 7), unit="bytes"),
 
-    row("Image replication (image-spreader, requires the Pushgateway)", 31),
+    # Spreader metrics come from the Pushgateway (scheduled mode) or from the
+    # /metrics endpoint (continuous mode); max() works with either job label.
+    row("Image replication (image-spreader: Pushgateway or continuous-mode /metrics)", 31),
     stat("Images below minCopies",
          'max(image_spreader_images_still_under_replicated)', gp(0, 32, 5, 5), decimals=0,
          thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1},
@@ -150,8 +152,10 @@ panels = [
     stat("Images tracked", 'max(image_spreader_images_tracked)', gp(5, 32, 4, 5), decimals=0),
     stat("Unplaceable images", 'max(image_spreader_images_unplaceable)', gp(9, 32, 4, 5), decimals=0,
          thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
-         desc="Under-replicated images for which no node satisfied the constraints (disk caps, "
-              "zone throttling, ineligible nodes). See SKIP lines in the logs."),
+         desc="Under-replicated images for which no node could take a copy in the last run. "
+              "Includes images only waiting for a free slot (node-busy / zone-busy: they are placed "
+              "by a later run) as well as blocked ones (disk caps, excluded or ineligible nodes). "
+              "The SKIP lines of the logs give the reasons."),
     stat("Time since last run", 'time() - max(image_spreader_last_run_timestamp_seconds)',
          gp(13, 32, 4, 5), unit="s",
          thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 3600},
@@ -171,7 +175,32 @@ panels = [
         target('max(image_spreader_images_still_under_replicated)', "below minCopies (end of run)", ref="B"),
         target('max(image_spreader_pulls_created)', "pulls created", ref="C"),
         target('max(image_spreader_pulls_inflight)', "pulls in flight", ref="D")],
-       gp(0, 37, 24, 8)),
+       gp(0, 37, 24, 8),
+       desc="Gauges of the LAST run: in continuous mode they keep their value between passes."),
+
+    row("image-spreader passes", 45),
+    ts("Passes by result (continuous mode)",
+       [target('sum by (result) (increase(image_spreader_runs_total[$__interval]))', "{{result}}")],
+       gp(0, 46, 8, 8), stack=True, draw="bars",
+       desc="Passes run by the continuous-mode Deployment (image_spreader_runs_total). No data in "
+            "scheduled mode: use 'Time since last run' and 'Last run' above."),
+    ts("What triggered passes (continuous mode)",
+       [target('sum by (reason) (increase(image_spreader_triggers_total[$__interval]))', "{{reason}}")],
+       gp(8, 46, 8, 8), stack=True, draw="bars",
+       desc="Relevant changes seen by the watches (pods, nodes, imagepulljobs) and periodic resyncs. "
+            "Several changes within debounceSeconds / minIntervalSeconds give a single pass, so this "
+            "is higher than the number of passes. The startup of the pod counts every existing "
+            "object once."),
+    {"id": nid(), "title": "Skipped image references (last run)", "type": "bargauge", "datasource": DS,
+     "gridPos": gp(16, 46, 8, 8),
+     "description": "Image references of running pods that are never spread, by reason: mutable-tag "
+                    "(:latest or untagged), digest-only, pull-secret (pullSecretImages=skip), "
+                    "filtered (include/exclude/excludeNamespaces).",
+     "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "fixed", "fixedColor": "blue"}},
+                     "overrides": []},
+     "options": {"orientation": "horizontal", "displayMode": "basic",
+                 "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False}},
+     "targets": [target('max by (reason) (image_spreader_images_skipped)', "{{reason}}", instant=True)]},
 ]
 
 dashboard = {

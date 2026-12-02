@@ -688,4 +688,19 @@ func TestConfigFileOverridesDefaults(t *testing.T) {
 	eq(t, c.ExcludeTargetNodeLabels, LabelSelector{"weak": "true", "exists": ""})
 	eq(t, c.SkipTags, []string{"latest", "main"})
 	eq(t, c.Job.Namespace, "default")
+	// Not in the file: the default selector is kept.
+	eq(t, c.ExcludeNodeLabels, Defaults().ExcludeNodeLabels)
+}
+
+// Helm renders `excludeLabels: null` as {}: that must clear the defaults,
+// not be merged into them.
+func TestEmptySelectorReplacesDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	_ = os.WriteFile(path, []byte(`{"excludeNodeLabels": {}, "excludeTargetNodeLabels": {"zone": "a"}}`), 0o600)
+	c, err := LoadConfig(path, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, c.ExcludeNodeLabels, LabelSelector{})
+	eq(t, c.ExcludeTargetNodeLabels, LabelSelector{"zone": "a"})
 }

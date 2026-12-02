@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - Unreleased
+
+### Security
+
+- Build with Go 1.27.4 (was 1.24.4, no longer supported): the standard library
+  compiled into the binary gets the fixes released since. Runtime image moved
+  to `distroless/static-debian13:nonroot`; both base images pinned by digest.
+- CI runs `govulncheck`; Dependabot updates Go, base images and actions.
+
+### Fixed
+
+- A node label selector in the config (`excludeLabels`, `includeLabels`,
+  `excludeTargetLabels`) now replaces the default instead of being merged into
+  it: `spreader.nodes.excludeLabels: null` really removes the Fargate and
+  virtual-kubelet exclusions.
+
+### Changed
+
+- Grafana dashboard: continuous-mode panels (passes by result, what triggered
+  them), skipped image references by reason, clearer descriptions.
+
+### Documentation
+
+- Security notes: listing pods exposes their specs, literal `env` values
+  included, and continuous mode keeps that access in a long-running pod.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

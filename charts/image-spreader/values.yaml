@@ -138,6 +138,8 @@ spreader:
     workerMaxUsage: 0.75
     # Nodes matching ANY of these labels are never targets and do not count as
     # holders. Value "" means "label exists".
+    # Helm merges maps with these defaults: to drop one, set it to null
+    # (e.g. `type: null`), or set `excludeLabels: null` to drop them all.
     excludeLabels:
       eks.amazonaws.com/compute-type: fargate
       type: virtual-kubelet

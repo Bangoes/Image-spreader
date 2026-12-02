@@ -1,0 +1,17 @@
+version: 2
+updates:
+  # Go toolchain / modules (go.mod)
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  # Base images of the Dockerfile (tags and digests)
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  # GitHub Actions versions
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
