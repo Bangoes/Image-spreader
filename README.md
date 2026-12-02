@@ -23,8 +23,95 @@ costs, or an outage when the upstream registry is down.
 
 In practice many images exist on only one node: single-replica workloads,
 StatefulSets, large ML/media images, internal tools. image-spreader makes
-sure each of them has at least `minCopies` copies spread across failure
-domains. It is careful about disk space and network bandwidth while doing it.
+sure each of them has at least `minCopies` copies, optionally across
+`minZones` failure domains. It is careful about disk space and network
+bandwidth while doing it. On a small on-prem cluster where it was first run,
+17 of the 57 images in use existed on a single node before the first pass.
+
+### Use cases
+
+- **Homelab or small business on hypervisors, modest uplink.** A hypervisor
+  goes down, or a rolling OS upgrade (Talos, kubeadm) reboots nodes one by
+  one: rescheduled pods get their images from the LAN instead of the internet
+  link. With `minZones: 2` and one zone per hypervisor, losing a whole host
+  never removes every copy of an image.
+- **Registry hosted in the cluster itself** (Harbor, Forgejo, Gitea, GitLab
+  registry). If the node running the registry dies, nothing can pull from it,
+  including the registry's own image when it is self-hosted. Copies on other
+  nodes break that loop. The same applies to everything needed to bring the
+  cluster back (CNI, ingress, cert-manager, DNS) when it comes from an
+  internal registry.
+- **Docker Hub rate limits and public registry outages.** One node drain can
+  move dozens of pods at once and exhaust the anonymous pull quota; Docker
+  Hub, quay.io and GHCR have outages too. With copies on the LAN,
+  rescheduling does not depend on them.
+- **Edge sites with intermittent connectivity** (shops, factories, ships,
+  remote sites on 4G or satellite links). A node can be replaced while the
+  WAN is down and the applications still start.
+- **Large images** (ML models baked into images, CUDA, video analytics). A
+  peer fetch over the LAN takes seconds instead of minutes, which matters on
+  expensive GPU nodes waiting for a cold start.
+- **Cloud egress and NAT costs.** Images pulled from the internet go through
+  a NAT gateway billed per GB; peer fetches do not. `zonePreference: avoid`
+  also keeps peer traffic inside an availability zone, at the cost of
+  resilience to a zone outage.
+- **Small private registries** (a Harbor on a NAS, a single `registry:2`):
+  copies spread the load and avoid a thundering herd after an incident.
+- **CI runners and batch jobs on autoscaled nodes.** Node churn regularly
+  removes the only copy of an image; the spreader puts the count back to
+  `minCopies`, and since it picks the emptiest disk, fresh nodes are warmed
+  first, so the next job landing there finds its image locally. Recommended
+  settings:
+  - `mode: continuous`: CI pods live a few minutes, a schedule would rarely
+    see them, a watch sees them as soon as they run;
+  - `maxInflightPerNode: 1` or `2`: otherwise a fresh, almost empty node
+    attracts most of the copies of a pass while its kubelet pulls the images
+    of its own pods (DaemonSets, the first job), and that first job starts
+    *slower*;
+  - `maxInflightPerZone: 0` on clouds (an availability zone holds many nodes,
+    a per-zone cap only slows convergence); keep it on-prem when a zone is a
+    hypervisor with a shared disk;
+  - `minNodeAgeMinutes` set from the node lifetime (see below);
+  - pinned tool images (`golang:1.27`, `node:24`, the runner image): mutable
+    and per-commit tags are not spread or not reused.
+
+  The spreader keeps N copies, not one per node. For images every new node
+  must have, combine it with an OpenKruise `ImagePullJob` using
+  `completionPolicy: Never` (it keeps applying to new nodes) or with
+  pre-warmed node images (AMI, Bottlerocket data volume snapshot). DaemonSet
+  images are not spread at all: on a new node they come from peers through
+  Spegel alone.
+
+### When it is not worth it
+
+- **One or two nodes:** no peer, or almost none.
+- **Workloads already spread:** images of Deployments with 2+ replicas on
+  different nodes, and of DaemonSets, are already on several nodes.
+- **A local cache already exists** (pull-through cache with Harbor, Zot or
+  `registry:2`), or fast lazy pulls (GKE Image Streaming, SOCI on EKS): the
+  gain shrinks to surviving an outage of that cache.
+- **Nodes that live shorter than a copy plus a few uses** (spot instances
+  interrupted early, very aggressive consolidation): copies leave with the
+  nodes before they serve anything. What matters is node lifetime compared
+  with how often the images are used, not "ephemeral" as such (see the CI use
+  case above). `nodes.minNodeAgeMinutes` skips young nodes and
+  `nodes.excludeTargetLabels` keeps a pool from receiving copies (copies
+  already there still count). The in-flight limits do not help here: they cap
+  how many pulls run at once, not where they go.
+- **Mutable tags** (`:latest`): excluded by design, pin your tags.
+
+The price: disk space (N copies of each image), the write I/O of the copies
+(see [Safety](#safety)), and OpenKruise with its broad RBAC (see
+[Security notes](#security-notes)).
+
+### Alternatives
+
+| Approach | What it does | Difference with image-spreader |
+|---|---|---|
+| Spegel alone | P2P sharing of what nodes already have | Enough when every image is already on 2+ nodes |
+| Pre-pull DaemonSet, kube-fledged | Pulls a fixed list of images on every node | Manual list, every node, no disk or zone awareness |
+| Pull-through cache (Harbor, Zot, `registry:2`) | One local copy of upstream images | Solves rate limits, but is itself a single point of failure |
+| image-spreader | N copies of the images actually running, spread across zones | Automatic, disk-aware, zone-aware; needs Spegel and OpenKruise |
 
 ## How it works
 
