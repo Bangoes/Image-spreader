@@ -89,6 +89,12 @@ spreader:
   replication:
     # Minimum number of nodes that must hold each image.
     minCopies: 2
+    # Minimum number of distinct zones (zoneLabel) the copies of each image must
+    # cover. 0 = no zone requirement (default). With 2, an image whose copies
+    # all sit in one zone (e.g. two VMs of the same hypervisor) gets one more
+    # copy in another zone, even if it already has minCopies copies; a copy in
+    # a zone that already has one is never added for that purpose.
+    minZones: 0
     # Limits on pulls; 0 = no limit. Unfinished jobs from previous runs count
     # for the in-flight limits.
     # Maximum number of new ImagePullJobs per run. 0: every image that can be
@@ -237,6 +243,11 @@ spreader:
     # Print a JSON summary line at the end of every run (usable by log-based
     # metrics: Loki, CloudWatch Logs metric filters, ...).
     logSummary: true
+    # Per-image series: copies of every tracked image and the nodes holding
+    # them (image_spreader_image_copies, image_spreader_image_node), used by
+    # the dashboard's "Images and their copies" row. Adds about
+    # (images tracked x (1 + copies)) series.
+    perImage: true
     # Optional Prometheus Pushgateway, e.g.
     # http://prometheus-pushgateway.monitoring.svc:9091
     pushgatewayUrl: ""

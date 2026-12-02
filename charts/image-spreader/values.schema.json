@@ -180,6 +180,10 @@
               "type": "integer",
               "minimum": 1
             },
+            "minZones": {
+              "type": "integer",
+              "minimum": 0
+            },
             "maxPullsPerRun": {
               "type": "integer",
               "minimum": 0
@@ -429,6 +433,9 @@
           "additionalProperties": false,
           "properties": {
             "logSummary": {
+              "type": "boolean"
+            },
+            "perImage": {
               "type": "boolean"
             },
             "pushgatewayUrl": {

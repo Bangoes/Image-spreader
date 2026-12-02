@@ -520,6 +520,7 @@ validated by `values.schema.json`. The most important ones:
 | `spreader.continuous.debounceSeconds` / `minIntervalSeconds` / `resyncSeconds` | `10` / `60` / `900` | Continuous mode pacing |
 | `spreader.continuous.serviceMonitor.enabled` | `false` | Scrape `/metrics` (continuous mode, prometheus-operator) |
 | `spreader.replication.minCopies` | `2` | Target number of nodes holding each image |
+| `spreader.replication.minZones` | `0` (none) | Distinct zones the copies of each image must cover (`2`: never all copies on one zone / hypervisor) |
 | `spreader.replication.maxPullsPerRun` | `0` (no limit) | New ImagePullJobs per run |
 | `spreader.replication.maxInflightPerNode` | `0` (no limit) | In-flight pulls per node |
 | `spreader.replication.maxInflightPerZone` | `1` | In-flight pulls per throttle domain (`0` = no limit) |
@@ -608,6 +609,10 @@ scrape; in continuous mode it serves `/metrics`. Three ways to export metrics:
    | `image_spreader_nodes_eligible` | Nodes allowed to receive copies |
    | `image_spreader_dry_run` | 1 in dry-run |
    | `image_spreader_last_run_success` / `_last_run_timestamp_seconds` | Liveness |
+   | `image_spreader_min_copies` / `image_spreader_min_zones` | Configured `minCopies` / `minZones` |
+   | `image_spreader_image_copies{image, nodes}` | Usable copies of each tracked image; `nodes` lists them (`spreader.metrics.perImage`) |
+   | `image_spreader_image_zones{image}` | Distinct zones covered by those copies (`perImage`) |
+   | `image_spreader_image_node{image, node, state}` | One series per image and node: `1` cached, `2` pulling, `3` planned by the last run (`perImage`) |
 
    Scrape the Pushgateway with `honor_labels: true`.
 3. **`/metrics` (continuous mode).** The same gauges, for the last pass
@@ -633,7 +638,10 @@ ServiceMonitor. This requires the prometheus-operator CRDs.
 variable, so it does not depend on a data source name, a `$spegel_namespace`
 variable, and a `$peer_label` variable (`pod` / `node` / `instance`). It
 shows the P2P hit ratio, bytes served by peers, miss latency, per-peer
-activity, Spegel CPU and memory, and the spreader's replication status. You
+activity, Spegel CPU and memory, the spreader's replication status, and
+(with `spreader.metrics.perImage`, on by default) every image with its number
+of copies, the nodes holding it, and an image x node matrix (cached /
+pulling / planned). You
 can also import the JSON file by hand.
 
 ## Limitations

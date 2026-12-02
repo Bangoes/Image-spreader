@@ -96,7 +96,24 @@ type Summary struct {
 	NodesEligible              int            `json:"nodes_eligible"`
 	Skipped                    map[string]int `json:"skipped"`
 	NodeIneligible             map[string]int `json:"node_ineligible"`
+	MinCopies                  int            `json:"min_copies"`
+	MinZones                   int            `json:"min_zones"`
 	Unplaceable                []Unplaceable  `json:"-"`
+	// Per-image copies (metrics.perImage); not in the log summary line.
+	Images []ImageCopies `json:"-"`
+}
+
+// ImageCopies tells where one tracked image is, at the time of the run.
+type ImageCopies struct {
+	Key string
+	// Usable copies (peer nodes): what counts against minCopies.
+	Cached []string
+	// Distinct zones of the usable copies: what counts against minZones.
+	Zones int
+	// Unfinished ImagePullJobs from earlier runs.
+	Pulling []string
+	// Pulls decided by this run (created, or only simulated in dry-run).
+	Planned []string
 }
 
 // LabelsMatch is true when every {key: value} of selector matches; value ""
@@ -385,6 +402,26 @@ func ApplyInflight(jobs []ImagePullJob, table map[string]*NodeInfo, holders map[
 	return inflight, domains
 }
 
+// ZoneRule says how ChooseTarget treats the zones that already hold a copy.
+type ZoneRule int
+
+const (
+	ZoneByPreference ZoneRule = iota // cfg.ZonePreference decides
+	ZonePreferNew                    // other zones first, then any (short of copies and zones)
+	ZoneRequireNew                   // other zones only (enough copies, too few zones)
+)
+
+// ZonesOf returns the distinct zones of the given nodes.
+func ZonesOf(nodes Set, table map[string]*NodeInfo) Set {
+	out := Set{}
+	for n := range nodes {
+		if info, ok := table[n]; ok {
+			out[info.Zone] = true
+		}
+	}
+	return out
+}
+
 // PeerHolders keeps the holders whose copy is usable.
 func PeerHolders(holders Set, table map[string]*NodeInfo) Set {
 	out := Set{}
@@ -400,7 +437,7 @@ func PeerHolders(holders Set, table map[string]*NodeInfo) Set {
 // and the rejection reasons when no node qualifies. inflight and domains are
 // the in-flight pulls per node and per throttle domain; a limit of 0 in the
 // config means "no limit".
-func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, inflight, domains map[string]int, cfg *Config) (string, map[string]int) {
+func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, inflight, domains map[string]int, cfg *Config, rule ZoneRule) (string, map[string]int) {
 	mb := float64(sizeBytes) / MiB
 	disk := float64(sizeBytes) * cfg.DiskFactor
 	zones := Set{}
@@ -462,11 +499,15 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 			}
 		}
 		sameZone := zones[i.Zone]
+		if rule == ZoneRequireNew && sameZone {
+			reasons["same-zone"]++
+			continue
+		}
 		zoneKey := false
-		switch cfg.ZonePreference {
-		case "prefer":
+		switch {
+		case rule != ZoneByPreference || cfg.ZonePreference == "prefer":
 			zoneKey = sameZone
-		case "avoid":
+		case cfg.ZonePreference == "avoid":
 			zoneKey = !sameZone
 		}
 		// Projected usage RATIO, not absolute free space: otherwise big
@@ -495,13 +536,28 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 	table := BuildNodeTable(nodes, disk, cfg, kruiseNodes, SpegelNodes(pods, cfg), now)
 	holders, sizes := CollectHolders(nodes, nodeImages)
 	wanted, skipped := CollectWanted(pods, cfg, holders)
+	// Snapshot the usable copies before in-flight and planned pulls are
+	// added to holders (per-image metrics report them separately).
+	var cached map[string]Set
+	if cfg.Metrics.PerImage {
+		cached = make(map[string]Set, len(wanted))
+		for k := range wanted {
+			cached[k] = PeerHolders(holders[k], table)
+		}
+	}
 	inflight, domains := ApplyInflight(jobs, table, holders)
 
-	copies := func(k string) int { return len(PeerHolders(holders[k], table)) }
+	// An image needs a copy when it has fewer than minCopies usable copies,
+	// or (minZones > 0) when its copies cover fewer than minZones zones.
+	need := func(k string) (copies, zones bool) {
+		have := PeerHolders(holders[k], table)
+		return len(have) < cfg.MinCopies, cfg.MinZones > 0 && len(ZonesOf(have, table)) < cfg.MinZones
+	}
+	underReplicated := func(k string) bool { c, z := need(k); return c || z }
 
 	var under []string
 	for k := range wanted {
-		if copies(k) < cfg.MinCopies {
+		if underReplicated(k) {
 			under = append(under, k)
 		}
 	}
@@ -524,7 +580,17 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 		if size == 0 {
 			size = int64(cfg.DefaultImageMB * MiB)
 		}
-		target, reasons := ChooseTarget(have, size, table, inflight, domains, cfg)
+		// Short of zones only: a copy in a zone that already has one would not
+		// help, so only new zones qualify. Short of copies (and maybe zones):
+		// new zones first, then any.
+		rule := ZoneByPreference
+		switch needCopies, needZones := need(key); {
+		case needZones && !needCopies:
+			rule = ZoneRequireNew
+		case needZones:
+			rule = ZonePreferNew
+		}
+		target, reasons := ChooseTarget(have, size, table, inflight, domains, cfg, rule)
 		if target == "" {
 			unplaceable = append(unplaceable, Unplaceable{Key: key, Holders: have.Sorted(), Reasons: reasons})
 			continue
@@ -549,10 +615,15 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 		NodesTotal:            len(table),
 		Skipped:               map[string]int{},
 		NodeIneligible:        map[string]int{},
+		MinCopies:             cfg.MinCopies,
+		MinZones:              cfg.MinZones,
 		Unplaceable:           unplaceable,
 	}
+	if cfg.Metrics.PerImage {
+		s.Images = imageCopies(wanted, cached, jobs, decisions, table)
+	}
 	for k := range wanted {
-		if copies(k) < cfg.MinCopies {
+		if underReplicated(k) {
 			s.ImagesStillUnderReplicated++
 		}
 	}
@@ -572,4 +643,28 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 		s.Skipped[r] = len(refs)
 	}
 	return decisions, s
+}
+
+// imageCopies builds the per-image view, sorted by image.
+func imageCopies(wanted map[string]Wanted, cached map[string]Set, jobs []ImagePullJob, decisions []Decision, table map[string]*NodeInfo) []ImageCopies {
+	pulling, planned := map[string]Set{}, map[string]Set{}
+	for i := range jobs {
+		if JobFinished(&jobs[i]) {
+			continue
+		}
+		key := Normalize(jobs[i].Spec.Image)
+		for _, n := range jobs[i].Spec.Selector.Names {
+			addTo(pulling, key, n)
+		}
+	}
+	for _, d := range decisions {
+		addTo(planned, d.Key, d.Node)
+	}
+	out := make([]ImageCopies, 0, len(wanted))
+	for k := range wanted {
+		out = append(out, ImageCopies{Key: k, Cached: cached[k].Sorted(), Zones: len(ZonesOf(cached[k], table)),
+			Pulling: pulling[k].Sorted(), Planned: planned[k].Sorted()})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Key < out[b].Key })
+	return out
 }

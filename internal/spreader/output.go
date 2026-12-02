@@ -92,5 +92,37 @@ func RenderMetrics(s *Summary, dryRun, success bool, now time.Time) string {
 	g("image_spreader_dry_run", b2i(dryRun), "1 when the spreader runs in dry-run mode.", "")
 	g("image_spreader_last_run_success", b2i(success), "1 when the last run completed.", "")
 	g("image_spreader_last_run_timestamp_seconds", now.Unix(), "Unix time of the last run.", "")
+	if s.MinCopies > 0 {
+		g("image_spreader_min_copies", s.MinCopies, "Configured minimum number of copies per image.", "")
+		g("image_spreader_min_zones", s.MinZones, "Configured minimum number of zones per image (0 = none).", "")
+	}
+	for _, im := range s.Images {
+		g("image_spreader_image_copies", len(im.Cached),
+			"Usable copies of a tracked image (nodes in the nodes label).",
+			fmt.Sprintf(`{image="%s",nodes="%s"}`, escapeLabel(im.Key), escapeLabel(strings.Join(im.Cached, ","))))
+	}
+	for _, im := range s.Images {
+		g("image_spreader_image_zones", im.Zones, "Distinct zones of the usable copies of a tracked image.",
+			fmt.Sprintf(`{image="%s"}`, escapeLabel(im.Key)))
+	}
+	// One series per (image, node): 1 cached, 2 pulling, 3 planned by this run.
+	for _, im := range s.Images {
+		for _, st := range []struct {
+			state string
+			value int
+			nodes []string
+		}{{"cached", 1, im.Cached}, {"pulling", 2, im.Pulling}, {"planned", 3, im.Planned}} {
+			for _, n := range st.nodes {
+				g("image_spreader_image_node", st.value,
+					"Image on a node: 1 cached, 2 pulling (earlier job), 3 planned by the last run.",
+					fmt.Sprintf(`{image="%s",node="%s",state="%s"}`, escapeLabel(im.Key), escapeLabel(n), st.state))
+			}
+		}
+	}
 	return b.String()
+}
+
+// escapeLabel escapes a Prometheus label value (text exposition format).
+func escapeLabel(v string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(v)
 }

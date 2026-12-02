@@ -71,6 +71,7 @@ Keys mirror the JSON tags of Config in internal/spreader/config.go.
       "listenAddress" (printf ":%d" (int $s.continuous.port)))
   "dryRun" $s.dryRun
   "minCopies" (int $s.replication.minCopies)
+  "minZones" (int $s.replication.minZones)
   "maxPullsPerRun" (int $s.replication.maxPullsPerRun)
   "maxInflightPerNode" (int $s.replication.maxInflightPerNode)
   "maxInflightPerZone" (int $s.replication.maxInflightPerZone)
@@ -118,7 +119,8 @@ Keys mirror the JSON tags of Config in internal/spreader/config.go.
       "pushgatewayUrl" $s.metrics.pushgatewayUrl
       "pushgatewayJob" $s.metrics.pushgatewayJob
       "groupingLabels" ($s.metrics.groupingLabels | default dict)
-      "logSummary" $s.metrics.logSummary)
+      "logSummary" $s.metrics.logSummary
+      "perImage" $s.metrics.perImage)
 -}}
 {{- toPrettyJson $cfg -}}
 {{- end -}}

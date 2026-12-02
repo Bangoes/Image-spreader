@@ -288,37 +288,37 @@ func (s *selection) table(c *Config) map[string]*NodeInfo {
 func TestPrefersOtherZoneThenLowestRatio(t *testing.T) {
 	c, s := cfg(t), newSelection()
 	// 1 GiB image is too big for the control plane (700 MB cap) -> b1 (other zone).
-	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "b1")
 }
 
 func TestSmallImageMayGoToControlPlane(t *testing.T) {
 	c, s := cfg(t), newSelection()
 	// cp ratio: (5G + 3*100M)/20G ~ 0.26 < b1 0.40, both other zones.
-	target, _ := ChooseTarget(set("a1"), 100*MiB, s.table(c), map[string]int{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), 100*MiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "cp")
 }
 
 func TestAvoidZoneMode(t *testing.T) {
 	c, s := cfg(t, func(c *Config) { c.ZonePreference = "avoid" }), newSelection()
-	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "a2")
 }
 
 func TestIgnoreZoneMode(t *testing.T) {
 	c, s := cfg(t, func(c *Config) { c.ZonePreference = "ignore" }), newSelection()
-	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "a2") // lowest projected ratio overall
 }
 
 func TestZoneBusyAndDiskCap(t *testing.T) {
 	c, s := cfg(t), newSelection()
 	tbl := s.table(c)
-	target, reasons := ChooseTarget(set("a1"), GiB, tbl, map[string]int{}, map[string]int{"z2": 1}, c)
+	target, reasons := ChooseTarget(set("a1"), GiB, tbl, map[string]int{}, map[string]int{"z2": 1}, c, ZoneByPreference)
 	eq(t, target, "a2")
 	eq(t, reasons["zone-busy"], 1)
 	// 25 GiB image * 3 = 75 GiB: exceeds every worker cap (a2: 85%).
-	target, reasons = ChooseTarget(set("a1"), 25*GiB, tbl, map[string]int{}, map[string]int{}, c)
+	target, reasons = ChooseTarget(set("a1"), 25*GiB, tbl, map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "")
 	if reasons["disk-usage-cap"] == 0 {
 		t.Fatal(reasons)
@@ -340,7 +340,7 @@ func TestIneligibleNodes(t *testing.T) {
 	eq(t, tbl["c"].Why, "excluded-by-label")
 	eq(t, tbl["d"].Why, "excluded-by-taint")
 	eq(t, tbl["e"].Why, "no-kruise-daemon")
-	target, _ := ChooseTarget(set("a"), GiB, tbl, map[string]int{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a"), GiB, tbl, map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "f")
 }
 
@@ -363,14 +363,14 @@ func TestExcludeTargetLabelsKeepsHolder(t *testing.T) {
 	eq(t, tbl["weak"].Peer, true)      // still counts as a copy
 	eq(t, tbl["weak"].Eligible, false) // never a target
 	eq(t, tbl["weak"].Why, "excluded-as-target")
-	target, _ := ChooseTarget(set("b"), GiB, tbl, map[string]int{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("b"), GiB, tbl, map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "c")
 }
 
 func TestNoDiskSource(t *testing.T) {
 	c, s := cfg(t, func(c *Config) { c.DiskSource = "none" }), newSelection()
 	s.disk = map[string]DiskUsage{}
-	target, _ := ChooseTarget(set("a1"), 20*GiB, s.table(c), map[string]int{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), 20*GiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
 	eq(t, target, "b1")
 }
 
@@ -515,6 +515,123 @@ func TestRequireSpegelNeedsLabels(t *testing.T) {
 	if err := c.Validate(); err == nil {
 		t.Fatal("an empty Spegel selector must be rejected")
 	}
+}
+
+func TestPerImageCopies(t *testing.T) {
+	nodes := []Node{node("n0", zone("z0")), node("n1", zone("z1")), node("n2", zone("z2")), node("n3", zone("z3"), notReady())}
+	pods := []Pod{
+		pod("app:1", "n0"), pod("app:1", "n3"), // n3 not Ready: not a usable copy
+		pod("db:2", "n1"),
+		pod("web:3", "n0"), pod("web:3", "n2"), // already at minCopies
+	}
+	jobs := []ImagePullJob{{Spec: ImagePullJobSpec{Image: "db:2", Selector: NodeSelector{Names: []string{"n2"}}}}}
+	c := cfg(t, func(c *Config) { c.MaxInflightPerZone = 0 })
+	decisions, s := Plan(nodes, pods, ni("n0", "n1", "n2", "n3"), jobs, uniform(100*GiB, "n0", "n1", "n2", "n3"), c, now)
+	eq(t, len(decisions), 1) // app:1 only; db:2 already has a pull in flight
+	eq(t, s.MinCopies, 2)
+	got := map[string]ImageCopies{}
+	for _, im := range s.Images {
+		got[im.Key] = im
+	}
+	eq(t, len(got), 3)
+	app := got["docker.io/library/app:1"]
+	eq(t, app.Cached, []string{"n0"})
+	eq(t, app.Planned, []string{decisions[0].Node})
+	db := got["docker.io/library/db:2"]
+	eq(t, db.Cached, []string{"n1"})
+	eq(t, db.Pulling, []string{"n2"})
+	eq(t, got["docker.io/library/web:3"].Cached, []string{"n0", "n2"})
+
+	txt := RenderMetrics(s, false, true, now)
+	for _, want := range []string{
+		"image_spreader_min_copies 2\n",
+		`image_spreader_image_copies{image="docker.io/library/web:3",nodes="n0,n2"} 2` + "\n",
+		`image_spreader_image_copies{image="docker.io/library/app:1",nodes="n0"} 1` + "\n",
+		`image_spreader_image_node{image="docker.io/library/db:2",node="n1",state="cached"} 1` + "\n",
+		`image_spreader_image_node{image="docker.io/library/db:2",node="n2",state="pulling"} 2` + "\n",
+		`image_spreader_image_node{image="docker.io/library/app:1",node="` + decisions[0].Node + `",state="planned"} 3` + "\n",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("missing %q in:\n%s", want, txt)
+		}
+	}
+	eq(t, strings.Count(txt, "# TYPE image_spreader_image_node gauge"), 1)
+	// Not in the JSON log line.
+	if strings.Contains(SummaryLine(s, false, true), "web:3") {
+		t.Error("per-image data must stay out of the summary line")
+	}
+
+	off := cfg(t, func(c *Config) { c.Metrics.PerImage = false })
+	_, s = Plan(nodes, pods, ni("n0", "n1", "n2", "n3"), jobs, uniform(100*GiB, "n0", "n1", "n2", "n3"), off, now)
+	eq(t, len(s.Images), 0)
+}
+
+func TestEscapeLabel(t *testing.T) {
+	eq(t, escapeLabel(`a"b\c`+"\n"), `a\"b\\c\n`)
+}
+
+// Two copies on the same zone (e.g. two VMs of one hypervisor).
+func sameZoneCluster() ([]Node, []Pod) {
+	nodes := []Node{node("n0", zone("rh34")), node("n1", zone("rh34")), node("n2", zone("i51s"))}
+	pods := []Pod{pod("app:1", "n0"), pod("app:1", "n1")}
+	return nodes, pods
+}
+
+func TestMinZonesDisabledByDefault(t *testing.T) {
+	nodes, pods := sameZoneCluster()
+	c := cfg(t)
+	eq(t, c.MinZones, 0)
+	decisions, s := Plan(nodes, pods, ni("n0", "n1", "n2"), nil, uniform(100*GiB, "n0", "n1", "n2"), c, now)
+	eq(t, len(decisions), 0)
+	eq(t, s.ImagesUnderReplicated, 0)
+}
+
+func TestMinZonesAddsCopyInNewZone(t *testing.T) {
+	nodes, pods := sameZoneCluster()
+	// Even with zonePreference=avoid, a zone-only shortfall needs a new zone.
+	c := cfg(t, func(c *Config) { c.MinZones, c.ZonePreference = 2, "avoid" })
+	decisions, s := Plan(nodes, pods, ni("n0", "n1", "n2"), nil, uniform(100*GiB, "n0", "n1", "n2"), c, now)
+	eq(t, s.ImagesUnderReplicated, 1)
+	eq(t, len(decisions), 1)
+	eq(t, decisions[0].Node, "n2")
+	eq(t, s.ImagesStillUnderReplicated, 0)
+	var im ImageCopies
+	for _, x := range s.Images {
+		im = x
+	}
+	eq(t, im.Zones, 1) // before the planned pull
+	if !strings.Contains(RenderMetrics(s, false, true, now), `image_spreader_image_zones{image="docker.io/library/app:1"} 1`) {
+		t.Error("missing image_spreader_image_zones")
+	}
+}
+
+func TestMinZonesNeverAddsSameZoneCopy(t *testing.T) {
+	nodes, pods := sameZoneCluster()
+	nodes = append(nodes, node("n3", zone("rh34")))
+	nodes[2] = node("n2", zone("i51s"), label("weak", "true")) // the only other zone is not a target
+	c := cfg(t, func(c *Config) {
+		c.MinZones = 2
+		c.ExcludeTargetNodeLabels = LabelSelector{"weak": "true"}
+	})
+	decisions, s := Plan(nodes, pods, ni("n0", "n1", "n2", "n3"), nil, uniform(100*GiB, "n0", "n1", "n2", "n3"), c, now)
+	eq(t, len(decisions), 0) // n3 (rh34) would not add a zone
+	eq(t, s.ImagesUnplaceable, 1)
+	eq(t, s.Unplaceable[0].Reasons["same-zone"], 1)
+}
+
+func TestMinZonesPrefersNewZoneWhenShortOfCopies(t *testing.T) {
+	nodes := []Node{node("n0", zone("z0")), node("n1", zone("z0")), node("n2", zone("z1"))}
+	disk := map[string]DiskUsage{"n0": {0, 100 * GiB}, "n1": {0, 100 * GiB}, "n2": {60 * GiB, 100 * GiB}}
+	// avoid + emptier n1 would pick n1; minZones=2 must pick n2 (new zone).
+	c := cfg(t, func(c *Config) { c.MinZones, c.ZonePreference = 2, "avoid" })
+	decisions, _ := Plan(nodes, []Pod{pod("app:1", "n0")}, ni("n0", "n1", "n2"), nil, disk, c, now)
+	eq(t, len(decisions), 1)
+	eq(t, decisions[0].Node, "n2")
+	// No new zone available: falls back to any node, minCopies still matters.
+	nodes[2] = node("n2", zone("z1"), notReady())
+	decisions, _ = Plan(nodes, []Pod{pod("app:1", "n0")}, ni("n0", "n1", "n2"), nil, disk, c, now)
+	eq(t, len(decisions), 1)
+	eq(t, decisions[0].Node, "n1")
 }
 
 func distinctNodes(ds []Decision) int {

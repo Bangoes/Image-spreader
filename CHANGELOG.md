@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- `spreader.replication.minZones` (default `0` = no zone requirement): the
+  copies of each image must cover at least that many distinct zones. An image
+  short of zones only gets a copy in a new zone (never in a zone that already
+  has one); an image short of copies and zones tries new zones first,
+  whatever `zonePreference` says. With `0`, decisions are unchanged.
+- `image_spreader_image_zones{image}` and `image_spreader_min_zones`; the
+  dashboard shows a Zones column and an "Images in a single zone" stat.
+
+- Per-image metrics (`spreader.metrics.perImage`, default `true`):
+  `image_spreader_image_copies{image, nodes}` (usable copies and the nodes
+  holding them), `image_spreader_image_node{image, node, state}` (cached /
+  pulling / planned) and `image_spreader_min_copies`.
+- Dashboard row "Images and their copies": images with at least minCopies
+  copies, share fully replicated, images below minCopies, a "Copies per image"
+  table (fewest first, with the nodes) and an image x node matrix.
+
 ## [0.2.0] - 2026-12-02
 
 ### Changed

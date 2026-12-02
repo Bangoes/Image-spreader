@@ -23,7 +23,10 @@ type Config struct {
 	DryRun     bool             `json:"dryRun"`
 	MinCopies  int              `json:"minCopies"`
 	// Limits; 0 = no limit.
-	MaxPullsPerRun     int    `json:"maxPullsPerRun"`
+	MaxPullsPerRun int `json:"maxPullsPerRun"`
+	// Minimum number of distinct zones (zoneLabel) the copies of an image
+	// must cover; 0 = no zone requirement.
+	MinZones           int    `json:"minZones"`
 	MaxInflightPerNode int    `json:"maxInflightPerNode"`
 	MaxInflightPerZone int    `json:"maxInflightPerZone"`
 	ZoneLabel          string `json:"zoneLabel"`
@@ -120,6 +123,9 @@ type MetricsConfig struct {
 	PushgatewayJob string            `json:"pushgatewayJob"`
 	GroupingLabels map[string]string `json:"groupingLabels"`
 	LogSummary     bool              `json:"logSummary"`
+	// Per-image series: copies of every tracked image and the nodes holding
+	// them. Cardinality: images tracked + their copies (a few per image).
+	PerImage bool `json:"perImage"`
 }
 
 // LabelSelector is a {label: value} map. Values may be any JSON scalar in
@@ -218,6 +224,7 @@ func Defaults() *Config {
 			PushgatewayJob: "image-spreader",
 			GroupingLabels: map[string]string{},
 			LogSummary:     true,
+			PerImage:       true,
 		},
 	}
 }
@@ -283,8 +290,8 @@ func (c *Config) Validate() error {
 	if c.RequireSpegel && len(c.SpegelPods.Labels) == 0 {
 		return fmt.Errorf("requireSpegel needs spegelPods.labels (an empty selector would match every pod)")
 	}
-	if c.MaxPullsPerRun < 0 || c.MaxInflightPerNode < 0 || c.MaxInflightPerZone < 0 {
-		return fmt.Errorf("maxPullsPerRun, maxInflightPerNode and maxInflightPerZone must be >= 0 (0 = no limit)")
+	if c.MaxPullsPerRun < 0 || c.MaxInflightPerNode < 0 || c.MaxInflightPerZone < 0 || c.MinZones < 0 {
+		return fmt.Errorf("maxPullsPerRun, maxInflightPerNode, maxInflightPerZone and minZones must be >= 0 (0 = no limit)")
 	}
 	if err := oneOf("pullSecretImages", c.PullSecretImages, "skip", "podNamespace"); err != nil {
 		return err

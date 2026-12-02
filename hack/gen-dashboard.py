@@ -15,6 +15,10 @@ DS = {"type": "prometheus", "uid": "${datasource}"}
 NS = 'namespace=~"$spegel_namespace"'
 V2_200 = f'{NS},handler="/v2/*",code="200",method="GET"'
 
+# Per-image series (one per image, whatever the scrape / push source).
+PER_IMAGE = 'max by (image) (image_spreader_image_copies)'
+MIN_COPIES = 'max(image_spreader_min_copies)'
+
 _id = [0]
 
 
@@ -28,8 +32,10 @@ def row(title, y):
             "gridPos": {"h": 1, "w": 24, "x": 0, "y": y}, "panels": []}
 
 
-def target(expr, legend=None, instant=False, ref="A"):
+def target(expr, legend=None, instant=False, ref="A", fmt=None):
     t = {"datasource": DS, "refId": ref, "expr": expr}
+    if fmt:
+        t["format"] = fmt
     if legend:
         t["legendFormat"] = legend
     if instant:
@@ -201,6 +207,90 @@ panels = [
      "options": {"orientation": "horizontal", "displayMode": "basic",
                  "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False}},
      "targets": [target('max by (reason) (image_spreader_images_skipped)', "{{reason}}", instant=True)]},
+
+    row("Images and their copies (spreader.metrics.perImage)", 54),
+    stat("Images with >= minCopies copies",
+         f'count({PER_IMAGE} >= scalar({MIN_COPIES})) or vector(0)',
+         gp(0, 55, 5, 5), decimals=0, color="green",
+         desc="Tracked images cached on at least minCopies usable nodes at the last run."),
+    stat("Fully replicated",
+         f'(count({PER_IMAGE} >= scalar({MIN_COPIES})) or vector(0)) / count({PER_IMAGE})',
+         gp(5, 55, 5, 5), unit="percentunit", decimals=0,
+         thresholds=[{"color": "red", "value": None}, {"color": "orange", "value": 0.5},
+                     {"color": "green", "value": 1}],
+         desc="Share of tracked images with at least minCopies usable copies."),
+    stat("Images below minCopies",
+         f'count({PER_IMAGE} < scalar({MIN_COPIES})) or vector(0)',
+         gp(10, 55, 5, 5), decimals=0,
+         thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
+         desc="Copies being pulled or planned are not counted yet (see the matrix)."),
+    stat("Images in a single zone",
+         'count(max by (image) (image_spreader_image_zones) < 2) or vector(0)',
+         gp(15, 55, 5, 5), decimals=0,
+         thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
+         desc="Images whose usable copies all sit in one zone (zoneLabel): losing that zone (or "
+              "hypervisor) loses every P2P copy. Set spreader.replication.minZones=2 to fix them."),
+    {**stat("Targets", MIN_COPIES, gp(20, 55, 4, 5), decimals=0,
+            desc="spreader.replication.minCopies and minZones (0 = no zone requirement)."),
+     "targets": [target(MIN_COPIES, "minCopies", instant=True),
+                 target('max(image_spreader_min_zones)', "minZones", instant=True, ref="B")],
+     "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+                 "colorMode": "value", "graphMode": "none", "textMode": "value_and_name"}},
+    {"id": nid(), "title": "Copies per image", "type": "table", "datasource": DS,
+     "gridPos": gp(0, 60, 10, 14),
+     "description": "Usable copies of every tracked image, the number of distinct zones they cover "
+                    "and the nodes holding them, fewest copies first. Colours assume minCopies = 2 "
+                    "and 2 zones (red: 0, orange: 1, green: 2+). Nodes that are not Ready, excluded "
+                    "or tainted do not count.",
+     "fieldConfig": {"defaults": {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}},
+                     "overrides": [{"matcher": {"id": "byName", "options": "Copies"},
+                                    "properties": [
+                                        {"id": "custom.cellOptions", "value": {"type": "color-background"}},
+                                        {"id": "custom.width", "value": 80},
+                                        {"id": "color", "value": {"mode": "thresholds"}},
+                                        {"id": "thresholds", "value": {"mode": "absolute", "steps": [
+                                            {"color": "red", "value": None}, {"color": "orange", "value": 1},
+                                            {"color": "green", "value": 2}]}}]},
+                                   {"matcher": {"id": "byName", "options": "Zones"},
+                                    "properties": [
+                                        {"id": "custom.cellOptions", "value": {"type": "color-background"}},
+                                        {"id": "custom.width", "value": 70},
+                                        {"id": "color", "value": {"mode": "thresholds"}},
+                                        {"id": "thresholds", "value": {"mode": "absolute", "steps": [
+                                            {"color": "red", "value": None}, {"color": "orange", "value": 1},
+                                            {"color": "green", "value": 2}]}}]}]},
+     "options": {"showHeader": True, "cellHeight": "sm", "footer": {"show": False}},
+     "targets": [target('max by (image, nodes) (image_spreader_image_copies)', instant=True, fmt="table"),
+                 target('max by (image) (image_spreader_image_zones)', instant=True, fmt="table", ref="B")],
+     "transformations": [
+         {"id": "merge", "options": {}},
+         {"id": "organize", "options": {
+             "excludeByName": {"Time": True},
+             "indexByName": {"image": 0, "Value #A": 1, "Value #B": 2, "nodes": 3},
+             "renameByName": {"image": "Image", "Value #A": "Copies", "Value #B": "Zones",
+                              "nodes": "Nodes"}}},
+         {"id": "sortBy", "options": {"sort": [{"field": "Copies"}]}}]},
+    {"id": nid(), "title": "Image x node", "type": "table", "datasource": DS,
+     "gridPos": gp(10, 60, 14, 14),
+     "description": "Where each image is: cached (usable copy), pulling (ImagePullJob from an earlier "
+                    "run still running) or planned (decided by the last run; only simulated in "
+                    "dry-run mode).",
+     "fieldConfig": {"defaults": {
+         "custom": {"align": "center", "cellOptions": {"type": "color-background"}},
+         "color": {"mode": "fixed", "fixedColor": "transparent"},
+         "mappings": [{"type": "value", "options": {
+             "1": {"text": "cached", "color": "green", "index": 0},
+             "2": {"text": "pulling", "color": "blue", "index": 1},
+             "3": {"text": "planned", "color": "orange", "index": 2}}}]},
+         "overrides": [{"matcher": {"id": "byName", "options": "image\\node"},
+                        "properties": [{"id": "custom.cellOptions", "value": {"type": "auto"}},
+                                       {"id": "custom.align", "value": "left"},
+                                       {"id": "displayName", "value": "Image"}]}]},
+     "options": {"showHeader": True, "cellHeight": "sm", "footer": {"show": False}},
+     "targets": [target('max by (image, node) (image_spreader_image_node)', instant=True, fmt="table")],
+     "transformations": [
+         {"id": "groupingToMatrix", "options": {
+             "columnField": "node", "rowField": "image", "valueField": "Value", "emptyValue": "empty"}}]},
 ]
 
 dashboard = {
