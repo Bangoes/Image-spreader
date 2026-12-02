@@ -18,13 +18,15 @@ import (
 type Config struct {
 	// scheduled: one pass per process (CronJob). continuous: long-running
 	// process that watches the cluster and runs a pass on relevant changes.
-	Mode               string           `json:"mode"`
-	Continuous         ContinuousConfig `json:"continuous"`
-	DryRun             bool             `json:"dryRun"`
-	MinCopies          int              `json:"minCopies"`
-	MaxPullsPerRun     int              `json:"maxPullsPerRun"`
-	MaxInflightPerZone int              `json:"maxInflightPerZone"`
-	ZoneLabel          string           `json:"zoneLabel"`
+	Mode       string           `json:"mode"`
+	Continuous ContinuousConfig `json:"continuous"`
+	DryRun     bool             `json:"dryRun"`
+	MinCopies  int              `json:"minCopies"`
+	// Limits; 0 = no limit.
+	MaxPullsPerRun     int    `json:"maxPullsPerRun"`
+	MaxInflightPerNode int    `json:"maxInflightPerNode"`
+	MaxInflightPerZone int    `json:"maxInflightPerZone"`
+	ZoneLabel          string `json:"zoneLabel"`
 	// Label used for in-flight throttling. Empty = same as ZoneLabel.
 	ThrottleLabel string `json:"throttleLabel"`
 	// prefer: copy to another zone first (resilience, may cost cross-zone
@@ -48,6 +50,10 @@ type Config struct {
 	// Only target nodes that have an OpenKruise NodeImage object, i.e. where
 	// kruise-daemon actually runs.
 	RequireKruiseDaemon bool `json:"requireKruiseDaemon"`
+	// Only target nodes running a Ready Spegel pod (matched by SpegelPods):
+	// a copy on a node without Spegel cannot be served to its peers.
+	RequireSpegel bool              `json:"requireSpegel"`
+	SpegelPods    SpegelPodSelector `json:"spegelPods"`
 
 	// Mutable tags are never spread (and should be excluded from Spegel too).
 	SkipTags []string `json:"skipTags"`
@@ -70,6 +76,12 @@ type Config struct {
 	Metrics          MetricsConfig `json:"metrics"`
 
 	includeRE, excludeRE []*regexp.Regexp
+}
+
+// SpegelPodSelector identifies the Spegel pods. Namespace "" = any.
+type SpegelPodSelector struct {
+	Namespace string        `json:"namespace"`
+	Labels    LabelSelector `json:"labels"`
 }
 
 // ContinuousConfig tunes the continuous mode.
@@ -152,7 +164,8 @@ func Defaults() *Config {
 		},
 		DryRun:             true,
 		MinCopies:          2,
-		MaxPullsPerRun:     3,
+		MaxPullsPerRun:     0,
+		MaxInflightPerNode: 0,
 		MaxInflightPerZone: 1,
 		ZoneLabel:          "topology.kubernetes.io/zone",
 		ZonePreference:     "prefer",
@@ -177,11 +190,18 @@ func Defaults() *Config {
 			"node.kubernetes.io/unschedulable",
 		},
 		RequireKruiseDaemon: true,
-		SkipTags:            []string{"latest"},
-		PullSecretImages:    "skip",
-		DiskSource:          "prometheus",
-		DiskFactor:          3,
-		DefaultImageMB:      300,
+		// Off when the key is absent, so that existing configs keep working;
+		// the Helm chart turns it on.
+		RequireSpegel: false,
+		SpegelPods: SpegelPodSelector{
+			Namespace: "spegel",
+			Labels:    LabelSelector{"app.kubernetes.io/name": "spegel"},
+		},
+		SkipTags:         []string{"latest"},
+		PullSecretImages: "skip",
+		DiskSource:       "prometheus",
+		DiskFactor:       3,
+		DefaultImageMB:   300,
 		Prometheus: PrometheusConfig{
 			NodeLabels:     []string{"node", "kubernetes_node", "nodename", "instance"},
 			Mountpoints:    []string{"/var/lib/containerd", "/var", "/"},
@@ -259,6 +279,12 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("continuous: need debounceSeconds >= 0, minIntervalSeconds >= 1 and "+
 				"resyncSeconds >= minIntervalSeconds, got %+v", k)
 		}
+	}
+	if c.RequireSpegel && len(c.SpegelPods.Labels) == 0 {
+		return fmt.Errorf("requireSpegel needs spegelPods.labels (an empty selector would match every pod)")
+	}
+	if c.MaxPullsPerRun < 0 || c.MaxInflightPerNode < 0 || c.MaxInflightPerZone < 0 {
+		return fmt.Errorf("maxPullsPerRun, maxInflightPerNode and maxInflightPerZone must be >= 0 (0 = no limit)")
 	}
 	if err := oneOf("pullSecretImages", c.PullSecretImages, "skip", "podNamespace"); err != nil {
 		return err

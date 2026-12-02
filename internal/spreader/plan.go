@@ -124,18 +124,46 @@ func LabelsAny(labels map[string]string, selector LabelSelector) bool {
 	return false
 }
 
-func NodeReady(n *Node) bool {
-	for _, c := range n.Status.Conditions {
-		if c.Type == "Ready" && c.Status == "True" {
+func NodeReady(n *Node) bool { return conditionTrue(n.Status.Conditions, "Ready") }
+
+func conditionTrue(conds []NodeCondition, t string) bool {
+	for _, c := range conds {
+		if c.Type == t && c.Status == "True" {
 			return true
 		}
 	}
 	return false
 }
 
+// IsSpegelPod tells whether p is a Spegel pod according to cfg.SpegelPods.
+func IsSpegelPod(p *Pod, cfg *Config) bool {
+	sel := cfg.SpegelPods
+	if len(sel.Labels) == 0 || (sel.Namespace != "" && p.Metadata.Namespace != sel.Namespace) {
+		return false
+	}
+	return LabelsMatch(p.Metadata.Labels, sel.Labels)
+}
+
+// SpegelNodes returns the nodes running a Ready Spegel pod, or nil when
+// requireSpegel is off.
+func SpegelNodes(pods []Pod, cfg *Config) Set {
+	if !cfg.RequireSpegel {
+		return nil
+	}
+	out := Set{}
+	for i := range pods {
+		p := &pods[i]
+		if p.Spec.NodeName != "" && IsSpegelPod(p, cfg) && conditionTrue(p.Status.Conditions, "Ready") {
+			out[p.Spec.NodeName] = true
+		}
+	}
+	return out
+}
+
 // BuildNodeTable classifies nodes. kruiseNodes is nil when the NodeImage
-// list is unavailable (requireKruiseDaemon is then not enforced).
-func BuildNodeTable(nodes []Node, disk map[string]DiskUsage, cfg *Config, kruiseNodes Set, now time.Time) map[string]*NodeInfo {
+// list is unavailable (requireKruiseDaemon is then not enforced);
+// spegelNodes is nil when requireSpegel is off.
+func BuildNodeTable(nodes []Node, disk map[string]DiskUsage, cfg *Config, kruiseNodes, spegelNodes Set, now time.Time) map[string]*NodeInfo {
 	throttleLabel := cfg.ThrottleLabel
 	if throttleLabel == "" {
 		throttleLabel = cfg.ZoneLabel
@@ -185,6 +213,10 @@ func BuildNodeTable(nodes []Node, disk map[string]DiskUsage, cfg *Config, kruise
 			info.Why = "control-plane-disabled"
 		case cfg.RequireKruiseDaemon && kruiseNodes != nil && !kruiseNodes[name]:
 			info.Why = "no-kruise-daemon"
+		case spegelNodes != nil && !spegelNodes[name]:
+			// Target only: a copy already there still counts (it may be a
+			// short Spegel restart during a rollout).
+			info.Why = "no-spegel"
 		case cfg.DiskSource != "none" && info.Size == 0:
 			info.Why = "no-disk-data"
 		}
@@ -333,9 +365,9 @@ func matchAny(res []*regexp.Regexp, s string) bool {
 func JobFinished(j *ImagePullJob) bool { return j.Status.CompletionTime != "" }
 
 // ApplyInflight counts unfinished ImagePullJobs as future copies. It returns
-// the nodes with a pull in flight and the in-flight count per throttle domain.
-func ApplyInflight(jobs []ImagePullJob, table map[string]*NodeInfo, holders map[string]Set) (Set, map[string]int) {
-	inflight, domains := Set{}, map[string]int{}
+// the in-flight count per node and per throttle domain.
+func ApplyInflight(jobs []ImagePullJob, table map[string]*NodeInfo, holders map[string]Set) (map[string]int, map[string]int) {
+	inflight, domains := map[string]int{}, map[string]int{}
 	for i := range jobs {
 		j := &jobs[i]
 		if JobFinished(j) {
@@ -344,7 +376,7 @@ func ApplyInflight(jobs []ImagePullJob, table map[string]*NodeInfo, holders map[
 		key := Normalize(j.Spec.Image)
 		for _, node := range j.Spec.Selector.Names {
 			addTo(holders, key, node)
-			inflight[node] = true
+			inflight[node]++
 			if info, ok := table[node]; ok {
 				domains[info.Domain]++
 			}
@@ -365,8 +397,10 @@ func PeerHolders(holders Set, table map[string]*NodeInfo) Set {
 }
 
 // ChooseTarget picks the best node to receive one more copy. It returns ""
-// and the rejection reasons when no node qualifies.
-func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, inflight Set, domains map[string]int, cfg *Config) (string, map[string]int) {
+// and the rejection reasons when no node qualifies. inflight and domains are
+// the in-flight pulls per node and per throttle domain; a limit of 0 in the
+// config means "no limit".
+func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, inflight, domains map[string]int, cfg *Config) (string, map[string]int) {
 	mb := float64(sizeBytes) / MiB
 	disk := float64(sizeBytes) * cfg.DiskFactor
 	zones := Set{}
@@ -378,6 +412,7 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 	type cand struct {
 		zoneKey bool
 		ratio   float64
+		busy    int // in-flight pulls on the node: spreads pulls when ratios tie
 		name    string
 	}
 	var best *cand
@@ -387,6 +422,9 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 		}
 		if a.ratio != b.ratio {
 			return a.ratio < b.ratio
+		}
+		if a.busy != b.busy {
+			return a.busy < b.busy
 		}
 		return a.name < b.name
 	}
@@ -399,11 +437,11 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 			reasons[i.Why]++
 			continue
 		}
-		if inflight[name] {
+		if cfg.MaxInflightPerNode > 0 && inflight[name] >= cfg.MaxInflightPerNode {
 			reasons["node-busy"]++
 			continue
 		}
-		if domains[i.Domain] >= cfg.MaxInflightPerZone {
+		if cfg.MaxInflightPerZone > 0 && domains[i.Domain] >= cfg.MaxInflightPerZone {
 			reasons["zone-busy"]++
 			continue
 		}
@@ -433,7 +471,7 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 		}
 		// Projected usage RATIO, not absolute free space: otherwise big
 		// nodes would always win over small ones.
-		c := &cand{zoneKey, math.Round(ratio*1e4) / 1e4, name}
+		c := &cand{zoneKey, math.Round(ratio*1e4) / 1e4, inflight[name], name}
 		if best == nil || less(c, best) {
 			best = c
 		}
@@ -454,7 +492,7 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 			kruiseNodes[ni.Metadata.Name] = true
 		}
 	}
-	table := BuildNodeTable(nodes, disk, cfg, kruiseNodes, now)
+	table := BuildNodeTable(nodes, disk, cfg, kruiseNodes, SpegelNodes(pods, cfg), now)
 	holders, sizes := CollectHolders(nodes, nodeImages)
 	wanted, skipped := CollectWanted(pods, cfg, holders)
 	inflight, domains := ApplyInflight(jobs, table, holders)
@@ -478,7 +516,7 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 	var decisions []Decision
 	var unplaceable []Unplaceable
 	for _, key := range under {
-		if len(decisions) >= cfg.MaxPullsPerRun {
+		if cfg.MaxPullsPerRun > 0 && len(decisions) >= cfg.MaxPullsPerRun {
 			break
 		}
 		have := PeerHolders(holders[key], table)
@@ -494,7 +532,7 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 		t := table[target]
 		t.Used += float64(size) * cfg.DiskFactor
 		domains[t.Domain]++
-		inflight[target] = true
+		inflight[target]++
 		addTo(holders, key, target)
 		w := wanted[key]
 		decisions = append(decisions, Decision{

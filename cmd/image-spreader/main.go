@@ -17,8 +17,9 @@
 //     create an OpenKruise ImagePullJob pinned to that node. kruise-daemon
 //     pulls through the CRI, so through containerd's mirror configuration,
 //     i.e. through Spegel when it is installed.
-//  4. Conservative throttling: at most maxPullsPerRun new pulls per pass, at
-//     most one in-flight pull per node and maxInflightPerZone per zone.
+//  4. Throttling: at most maxPullsPerRun new pulls per pass,
+//     maxInflightPerNode in-flight pulls per node and maxInflightPerZone per
+//     zone (0 = no limit; defaults: unlimited, unlimited, 1).
 //
 // Modes (config key "mode"):
 //

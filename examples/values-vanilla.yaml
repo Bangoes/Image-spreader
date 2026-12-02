@@ -25,7 +25,6 @@ spreader:
   dryRun: true
   replication:
     minCopies: 2
-    maxPullsPerRun: 3
     # On-prem: nodes are often labelled per rack / hypervisor host.
     zoneLabel: topology.kubernetes.io/zone
     zonePreference: prefer

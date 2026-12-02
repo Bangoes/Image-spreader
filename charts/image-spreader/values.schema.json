@@ -184,9 +184,13 @@
               "type": "integer",
               "minimum": 0
             },
+            "maxInflightPerNode": {
+              "type": "integer",
+              "minimum": 0
+            },
             "maxInflightPerZone": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 0
             },
             "zoneLabel": {
               "type": "string"
@@ -298,6 +302,25 @@
             },
             "requireKruiseDaemon": {
               "type": "boolean"
+            },
+            "requireSpegel": {
+              "type": "boolean"
+            },
+            "spegelPods": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "namespace": {
+                  "type": "string"
+                },
+                "labels": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              }
             }
           }
         },

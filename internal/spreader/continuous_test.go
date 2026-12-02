@@ -22,7 +22,7 @@ func rawJSON(v any) json.RawMessage {
 
 func TestTrackerIgnoresIrrelevantChanges(t *testing.T) {
 	tr := &tracker{sigs: map[string]string{}}
-	pods := watchSpec{name: "pods", sig: podSig, triggerOnAdd: true}
+	pods := watchSpec{name: "pods", sig: podSigFor(cfg(t)), triggerOnAdd: true}
 	jobs := watchSpec{name: "imagepulljobs", sig: jobSig}
 
 	p := pod("app:1", "n0")
@@ -152,8 +152,9 @@ func TestContinuousLoop(t *testing.T) {
 	p.Metadata.UID = "p1"
 	w.ch("/api/v1/pods") <- WatchEvent{"ADDED", rawJSON(p)}
 	waitFor(t, "startup pass", func() bool { return kube.count() == 1 })
-	code, _ := get("/readyz")
-	eq(t, code, 200)
+	// count() moves when the pass STARTS listing; /readyz turns 200 when it
+	// ENDS: wait for the end instead of assuming it.
+	waitFor(t, "readiness after the first pass", func() bool { code, _ := get("/readyz"); return code == 200 })
 	_, metrics := get("/metrics")
 	for _, want := range []string{"image_spreader_pulls_planned 2\n", `image_spreader_runs_total{result="success"} 1`} {
 		if !strings.Contains(metrics, want) {
@@ -175,7 +176,7 @@ func TestContinuousLoop(t *testing.T) {
 	waitFor(t, "triggered pass", func() bool { return kube.count() == 2 })
 	time.Sleep(150 * time.Millisecond)
 	eq(t, kube.count(), 2)
-	code, _ = get("/healthz")
+	code, _ := get("/healthz")
 	eq(t, code, 200)
 
 	cancel()
@@ -194,6 +195,25 @@ func TestContinuousResync(t *testing.T) {
 		resync: 30 * time.Millisecond, watchBackoffMax: time.Second}
 	go func() { _ = runContinuous(ctx, c, kube, &fakeWatcher{}, tm, ln) }()
 	waitFor(t, "periodic passes without any event", func() bool { return kube.count() >= 3 })
+}
+
+// With requireSpegel, a Spegel pod becoming Ready is a relevant change.
+func TestTrackerSpegelReadiness(t *testing.T) {
+	tr := &tracker{sigs: map[string]string{}}
+	c := cfg(t, func(c *Config) { c.RequireSpegel = true })
+	pods := watchSpec{name: "pods", sig: podSigFor(c), triggerOnAdd: true}
+	sp := spegelPod("n1", false)
+	sp.Metadata.UID = "s1"
+	tr.relevant(&pods, WatchEvent{"ADDED", rawJSON(sp)})
+	sp.Status.Conditions[0].Status = "True"
+	eq(t, tr.relevant(&pods, WatchEvent{"MODIFIED", rawJSON(sp)}), true)
+	// Readiness of an ordinary pod is still ignored.
+	p := pod("app:1", "n0")
+	p.Metadata.UID = "p1"
+	p.Status.Conditions = []NodeCondition{{"Ready", "False"}}
+	tr.relevant(&pods, WatchEvent{"ADDED", rawJSON(p)})
+	p.Status.Conditions[0].Status = "True"
+	eq(t, tr.relevant(&pods, WatchEvent{"MODIFIED", rawJSON(p)}), false)
 }
 
 func TestContinuousConfigValidation(t *testing.T) {

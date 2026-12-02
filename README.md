@@ -77,10 +77,11 @@ Every run (by default every 30 minutes) does the following:
    - Sorting: first by zone (`zonePreference`, by default a zone that does
      not hold the image yet), then by the lowest projected usage **ratio**
      (not absolute free space, which would always favour the largest nodes).
-4. **Throttling.** It creates at most `maxPullsPerRun` (3) jobs per run, keeps
-   at most one in-flight pull per node, and allows at most
-   `maxInflightPerZone` (1) in-flight pulls per zone, counting unfinished jobs
-   from earlier runs.
+4. **Throttling.** It allows at most `maxInflightPerZone` (1) in-flight pulls
+   per zone, counting unfinished jobs from earlier runs. Two optional limits
+   are off by default (`0` = no limit): `maxPullsPerRun` (new jobs per run) and
+   `maxInflightPerNode` (in-flight pulls per node). When several pulls can go
+   to equally good nodes, they are spread before stacking up on one node.
 5. **Action.** It creates an `ImagePullJob` with `selector.names: [node]`,
    `completionPolicy: Always`, `activeDeadlineSeconds` and
    `ttlSecondsAfterFinished`, so finished jobs are garbage collected.
@@ -88,8 +89,8 @@ Every run (by default every 30 minutes) does the following:
 ## Run modes
 
 `spreader.mode` chooses how passes are triggered. Both modes run the **same
-pass** (same inventory, placement and limits: `maxPullsPerRun`, one in-flight
-pull per node, `maxInflightPerZone`); only *when* it runs differs.
+pass** (same inventory, placement and limits: `maxPullsPerRun`,
+`maxInflightPerNode`, `maxInflightPerZone`); only *when* it runs differs.
 
 | | `scheduled` (default) | `continuous` |
 |---|---|---|
@@ -148,7 +149,7 @@ stopped answering (`CreateContainerError: context deadline exceeded`) for about
 20 minutes. On the control-plane VM, etcd stalled on the same disk and the API
 server VIP was briefly unreachable.
 
-Lessons, and the defaults that follow from them:
+Lessons, and the settings that follow from them:
 
 - A pull costs **disk write I/O** about 3x the compressed image size
   (unpacking), on top of network. A node whose disk can't absorb that will stall
@@ -160,13 +161,19 @@ Lessons, and the defaults that follow from them:
   Those nodes still count as copies, so Spegel can still serve from them; they
   just never receive new pulls. (`nodes.excludeLabels` is different: it removes
   nodes entirely, they don't count as copies either.)
-- There is **at most one in-flight pull per zone** (`maxInflightPerZone: 1`).
-  On-prem, give nodes that share a disk or an uplink (same hypervisor, rack or
-  site) the same `topology.kubernetes.io/zone` label, or set a dedicated
-  `replication.throttleLabel`.
-- There is at most one in-flight pull per node, and at most 3 new pulls per run.
-- Pulls are large on purpose (largest images first). On slow disks or links,
-  lower `maxPullsPerRun` and consider `pullJob.timeoutSeconds`.
+- By default there is **at most one in-flight pull per zone**
+  (`maxInflightPerZone: 1`); it is the only limit on by default. On-prem,
+  give nodes that share a disk or an uplink (same hypervisor, rack or site)
+  the same `topology.kubernetes.io/zone` label, or set a dedicated
+  `replication.throttleLabel`. **A node without a zone label is its own zone**,
+  so without labels nothing stops parallel pulls on VMs that share a disk.
+- `maxPullsPerRun` and `maxInflightPerNode` are **unlimited by default** (`0`).
+  A single run then queues every placeable copy at once, and with
+  `maxInflightPerZone: 0` a node may unpack several images in parallel. On
+  slow or shared disks, set `maxInflightPerNode: 1` and a `maxPullsPerRun`
+  (3 is conservative), and consider `pullJob.timeoutSeconds`. The setup of the
+  incident above needs `maxInflightPerZone: 1` with one zone per hypervisor.
+- Pulls are large on purpose (largest images first).
 - If kruise-manager is down when you delete an ImagePullJob, the entry stays
   in that node's `NodeImage` spec and kruise-daemon **keeps pulling**. To really
   cancel it, remove `/spec/images/<repo>` from the `NodeImage` once the kruise
@@ -227,12 +234,31 @@ policy ([k3s docs][k3s-mirror]).
 
 ### Security notes
 
-- **RBAC.** The spreader can read pods, nodes and NodeImages cluster-wide, and
-  can create and delete ImagePullJobs **in one namespace**. It can **not**
-  use `nodes/proxy`. The opt-in `disk.source: kubelet-summary` adds
-  `nodes/proxy get`, which gives access to the kubelet API of every node,
-  including exec into any pod ([kubelet authz][kubelet-authz]). Only use it if
-  you accept that.
+- **RBAC, least privilege.** Each component gets only what it uses:
+
+  | Component | Permissions | Why |
+  |---|---|---|
+  | spreader | `list` pods, nodes, `nodeimages` (cluster) | inventory, holders, Spegel / kruise-daemon presence |
+  | spreader | `list`, `create` ImagePullJobs (job namespace only) | in-flight pulls, new pulls. No `get`/`update`/`delete`: finished jobs are removed by OpenKruise (`ttlSecondsAfterFinished`) |
+  | spreader, continuous mode | `+ watch` on the same three | change detection |
+  | spreader, `pullSecretImages: podNamespace` | ImagePullJob rule cluster-wide instead of one namespace | jobs must sit next to the pod's pull secrets ([OpenKruise docs][kruise-ipj]) |
+  | spreader, `disk.source: kubelet-summary` | `+ get nodes/proxy` | **full kubelet API of every node, exec into any pod included** ([kubelet authz][kubelet-authz]). Opt-in only |
+  | Spegel | none (no Role or binding) | DNS bootstrap, never calls the API. Its chart does not let us disable the token mount; the token only carries the default rights of any authenticated user (discovery, self-reviews) |
+  | OpenKruise | as shipped by the kruise chart | see below |
+
+  API discovery (`/apis/apps.kruise.io`) needs no rule: the default
+  `system:discovery` ClusterRole grants it to every authenticated user.
+
+  **OpenKruise is the exception.** Its chart hardcodes its RBAC and exposes no
+  value to reduce it. kruise-manager runs every controller (CloneSet,
+  SidecarSet, ...) whatever features you use, so it gets broad rights
+  (including Secrets and webhook configurations); kruise-daemon gets `patch`
+  and `update` on all pods (ContainerRecreateRequest, pod probes) although
+  ImagePullJob only needs `nodeimages`. Trimming these roles would need a fork
+  or a Helm post-renderer, and kruise-manager is not known to start with
+  partial rights (its informers list every kind it manages). Mitigations:
+  `PodWebhook=false` (default here), keep `kruise-system` free of other
+  workloads, and treat its ServiceAccounts as cluster-admin-level.
 - **Reading pods means reading their specs, environment included.** `list
   pods` cluster-wide returns every pod spec, including literal `env` values.
   Kubernetes RBAC cannot restrict a read to some fields. A secret written
@@ -432,6 +458,10 @@ The spreader auto-detects the ImagePullJob API version (`v1beta1`, else
 `PodWebhook=false`, or that you accept the pod webhooks
 ([Safety](#openkruise-pod-webhooks-podwebhookfalse-is-mandatory)).
 
+
+Embedded Spegel (k3s / RKE2 `embedded-registry`) has no Spegel pods: set
+`spreader.nodes.requireSpegel=false`. With your own Spegel installation, set
+`spreader.nodes.spegelPods` (namespace and labels of its pods).
 ### From dry-run to live
 
 ```bash
@@ -490,8 +520,9 @@ validated by `values.schema.json`. The most important ones:
 | `spreader.continuous.debounceSeconds` / `minIntervalSeconds` / `resyncSeconds` | `10` / `60` / `900` | Continuous mode pacing |
 | `spreader.continuous.serviceMonitor.enabled` | `false` | Scrape `/metrics` (continuous mode, prometheus-operator) |
 | `spreader.replication.minCopies` | `2` | Target number of nodes holding each image |
-| `spreader.replication.maxPullsPerRun` | `3` | New ImagePullJobs per run |
-| `spreader.replication.maxInflightPerZone` | `1` | In-flight pulls per throttle domain (plus a hard limit of 1 per node) |
+| `spreader.replication.maxPullsPerRun` | `0` (no limit) | New ImagePullJobs per run |
+| `spreader.replication.maxInflightPerNode` | `0` (no limit) | In-flight pulls per node |
+| `spreader.replication.maxInflightPerZone` | `1` | In-flight pulls per throttle domain (`0` = no limit) |
 | `spreader.replication.zoneLabel` | `topology.kubernetes.io/zone` | Failure domain label (nodes without it are their own zone) |
 | `spreader.replication.throttleLabel` | `""` | Label grouping nodes that share an uplink (defaults to `zoneLabel`) |
 | `spreader.replication.zonePreference` | `prefer` | `prefer` / `avoid` / `ignore` another zone for the next copy |
@@ -503,6 +534,7 @@ validated by `values.schema.json`. The most important ones:
 | `spreader.nodes.controlPlaneMaxImageMB` / `controlPlaneMaxUsage` | `700` / `0.65` | Control-plane limits |
 | `spreader.nodes.excludeLabels` | Fargate, virtual-kubelet | Never targets, never counted as holders |
 | `spreader.nodes.excludeTargetLabels` | `{}` | Never targets, but still counted as holders (weak disk/link nodes) |
+| `spreader.nodes.requireSpegel` / `spegelPods` | `true` / `app.kubernetes.io/name: spegel` | Only nodes with a Ready Spegel pod receive copies |
 | `spreader.nodes.excludeTaints` | Karpenter / CA deletion taints | Same, by taint key |
 | `spreader.nodes.minNodeAgeMinutes` | `0` | Skip young nodes (autoscaling) |
 | `spreader.disk.source` | `prometheus` | `prometheus` / `none` / `kubelet-summary` (needs `nodes/proxy`) |

@@ -202,7 +202,7 @@ func Run(cfgIn *Config, c Client) (*Summary, error) {
 		}
 		s.PullsCreated++
 	}
-	if len(decisions) >= cfg.MaxPullsPerRun && s.ImagesStillUnderReplicated > 0 {
+	if cfg.MaxPullsPerRun > 0 && len(decisions) >= cfg.MaxPullsPerRun && s.ImagesStillUnderReplicated > 0 {
 		Logf("maxPullsPerRun=%d reached, the rest is deferred to the next run", cfg.MaxPullsPerRun)
 	}
 	verb := "created"

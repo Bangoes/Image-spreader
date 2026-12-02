@@ -282,43 +282,43 @@ func newSelection() *selection {
 }
 
 func (s *selection) table(c *Config) map[string]*NodeInfo {
-	return BuildNodeTable(s.nodes, s.disk, c, s.kn, now)
+	return BuildNodeTable(s.nodes, s.disk, c, s.kn, nil, now)
 }
 
 func TestPrefersOtherZoneThenLowestRatio(t *testing.T) {
 	c, s := cfg(t), newSelection()
 	// 1 GiB image is too big for the control plane (700 MB cap) -> b1 (other zone).
-	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), Set{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c)
 	eq(t, target, "b1")
 }
 
 func TestSmallImageMayGoToControlPlane(t *testing.T) {
 	c, s := cfg(t), newSelection()
 	// cp ratio: (5G + 3*100M)/20G ~ 0.26 < b1 0.40, both other zones.
-	target, _ := ChooseTarget(set("a1"), 100*MiB, s.table(c), Set{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), 100*MiB, s.table(c), map[string]int{}, map[string]int{}, c)
 	eq(t, target, "cp")
 }
 
 func TestAvoidZoneMode(t *testing.T) {
 	c, s := cfg(t, func(c *Config) { c.ZonePreference = "avoid" }), newSelection()
-	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), Set{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c)
 	eq(t, target, "a2")
 }
 
 func TestIgnoreZoneMode(t *testing.T) {
 	c, s := cfg(t, func(c *Config) { c.ZonePreference = "ignore" }), newSelection()
-	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), Set{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), GiB, s.table(c), map[string]int{}, map[string]int{}, c)
 	eq(t, target, "a2") // lowest projected ratio overall
 }
 
 func TestZoneBusyAndDiskCap(t *testing.T) {
 	c, s := cfg(t), newSelection()
 	tbl := s.table(c)
-	target, reasons := ChooseTarget(set("a1"), GiB, tbl, Set{}, map[string]int{"z2": 1}, c)
+	target, reasons := ChooseTarget(set("a1"), GiB, tbl, map[string]int{}, map[string]int{"z2": 1}, c)
 	eq(t, target, "a2")
 	eq(t, reasons["zone-busy"], 1)
 	// 25 GiB image * 3 = 75 GiB: exceeds every worker cap (a2: 85%).
-	target, reasons = ChooseTarget(set("a1"), 25*GiB, tbl, Set{}, map[string]int{}, c)
+	target, reasons = ChooseTarget(set("a1"), 25*GiB, tbl, map[string]int{}, map[string]int{}, c)
 	eq(t, target, "")
 	if reasons["disk-usage-cap"] == 0 {
 		t.Fatal(reasons)
@@ -340,7 +340,7 @@ func TestIneligibleNodes(t *testing.T) {
 	eq(t, tbl["c"].Why, "excluded-by-label")
 	eq(t, tbl["d"].Why, "excluded-by-taint")
 	eq(t, tbl["e"].Why, "no-kruise-daemon")
-	target, _ := ChooseTarget(set("a"), GiB, tbl, Set{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a"), GiB, tbl, map[string]int{}, map[string]int{}, c)
 	eq(t, target, "f")
 }
 
@@ -348,7 +348,7 @@ func TestTooYoungNode(t *testing.T) {
 	young := node("y", zone("z1"))
 	young.Metadata.CreationTimestamp = now.Add(-5 * time.Minute).Format(time.RFC3339)
 	c := cfg(t, func(c *Config) { c.MinNodeAgeMinutes = 30 })
-	tbl := BuildNodeTable([]Node{young}, uniform(100*GiB, "y"), c, nil, now)
+	tbl := BuildNodeTable([]Node{young}, uniform(100*GiB, "y"), c, nil, nil, now)
 	eq(t, tbl["y"].Why, "too-young")
 }
 
@@ -363,14 +363,14 @@ func TestExcludeTargetLabelsKeepsHolder(t *testing.T) {
 	eq(t, tbl["weak"].Peer, true)      // still counts as a copy
 	eq(t, tbl["weak"].Eligible, false) // never a target
 	eq(t, tbl["weak"].Why, "excluded-as-target")
-	target, _ := ChooseTarget(set("b"), GiB, tbl, Set{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("b"), GiB, tbl, map[string]int{}, map[string]int{}, c)
 	eq(t, target, "c")
 }
 
 func TestNoDiskSource(t *testing.T) {
 	c, s := cfg(t, func(c *Config) { c.DiskSource = "none" }), newSelection()
 	s.disk = map[string]DiskUsage{}
-	target, _ := ChooseTarget(set("a1"), 20*GiB, s.table(c), Set{}, map[string]int{}, c)
+	target, _ := ChooseTarget(set("a1"), 20*GiB, s.table(c), map[string]int{}, map[string]int{}, c)
 	eq(t, target, "b1")
 }
 
@@ -387,7 +387,7 @@ func TestEndToEndLimits(t *testing.T) {
 	for _, im := range []string{"app0:1", "app1:1", "app2:1", "app3:1", "app4:1"} {
 		pods = append(pods, pod(im, "n0"))
 	}
-	c := cfg(t)
+	c := cfg(t, func(c *Config) { c.MaxPullsPerRun, c.MaxInflightPerNode = 3, 1 })
 	decisions, s := Plan(nodes, pods, ni(names...), nil, disk, c, now)
 	// n0 is in z0 -> z1 nodes are preferred; 1 in-flight per zone means
 	// 1 pull to z1, then 1 to z0, then nothing left.
@@ -399,6 +399,122 @@ func TestEndToEndLimits(t *testing.T) {
 	decisions, _ = Plan(nodes, pods, ni(names...), nil, disk, c, now)
 	eq(t, len(decisions), 3)           // maxPullsPerRun
 	eq(t, distinctNodes(decisions), 3) // 1 in-flight per node
+}
+
+// Defaults: no limit per run nor per node; only maxInflightPerZone (1).
+func TestDefaultsHaveNoRunOrNodeLimit(t *testing.T) {
+	c := cfg(t)
+	eq(t, c.MaxPullsPerRun, 0)
+	eq(t, c.MaxInflightPerNode, 0)
+	nodes := []Node{node("n0", zone("z0")), node("n1"), node("n2"), node("n3")} // n1..n3: own zone each
+	var pods []Pod
+	for _, im := range []string{"a:1", "b:1", "c:1", "d:1", "e:1", "f:1", "g:1"} {
+		pods = append(pods, pod(im, "n0"))
+	}
+	decisions, s := Plan(nodes, pods, ni("n0", "n1", "n2", "n3"), nil, uniform(100*GiB, "n0", "n1", "n2", "n3"),
+		cfg(t, func(c *Config) { c.MaxInflightPerZone = 0 }), now)
+	eq(t, len(decisions), 7) // every image placed in one pass
+	eq(t, s.ImagesStillUnderReplicated, 0)
+	perNode := map[string]int{}
+	for _, d := range decisions {
+		perNode[d.Node]++
+	}
+	// Spread over the 3 other nodes (lowest projected usage, then fewest in flight).
+	eq(t, len(perNode), 3)
+	for n, k := range perNode {
+		if k < 2 || k > 3 {
+			t.Errorf("%s got %d pulls: %v", n, k, perNode)
+		}
+	}
+}
+
+func TestPerNodeLimit(t *testing.T) {
+	nodes := []Node{node("n0", zone("z0")), node("n1", zone("z1"))}
+	pods := []Pod{pod("a:1", "n0"), pod("b:1", "n0"), pod("c:1", "n0")}
+	c := cfg(t, func(c *Config) { c.MaxInflightPerNode, c.MaxInflightPerZone = 2, 0 })
+	decisions, s := Plan(nodes, pods, ni("n0", "n1"), nil, uniform(100*GiB, "n0", "n1"), c, now)
+	eq(t, len(decisions), 2)
+	eq(t, s.ImagesUnplaceable, 1)
+	eq(t, s.Unplaceable[0].Reasons["node-busy"], 1)
+}
+
+// With no disk data every ratio is 0: pulls must still be spread, not all
+// sent to the first node by name.
+func TestTieBreakSpreadsPullsWithoutDiskData(t *testing.T) {
+	nodes := []Node{node("n0"), node("n1"), node("n2")}
+	pods := []Pod{pod("a:1", "n0"), pod("b:1", "n0")}
+	c := cfg(t, noDisk, func(c *Config) { c.MaxInflightPerZone = 0 })
+	decisions, _ := Plan(nodes, pods, ni("n0", "n1", "n2"), nil, nil, c, now)
+	eq(t, len(decisions), 2)
+	eq(t, distinctNodes(decisions), 2)
+}
+
+func TestNegativeLimitRejected(t *testing.T) {
+	c := Defaults()
+	c.MaxInflightPerNode = -1
+	if err := c.Validate(); err == nil {
+		t.Fatal("negative limit must be rejected")
+	}
+}
+
+func spegelPod(nodeName string, ready bool) Pod {
+	p := pod("ghcr.io/spegel-org/spegel:v0.8.2", nodeName, ns("spegel"), owner("DaemonSet"))
+	p.Metadata.Labels = map[string]string{"app.kubernetes.io/name": "spegel"}
+	st := "False"
+	if ready {
+		st = "True"
+	}
+	p.Status.Conditions = []NodeCondition{{"Ready", st}}
+	return p
+}
+
+func TestRequireSpegel(t *testing.T) {
+	nodes := []Node{node("n0", zone("z0")), node("n1", zone("z1")), node("n2", zone("z2")), node("n3", zone("z3"))}
+	pods := []Pod{
+		pod("app:1", "n0"),
+		spegelPod("n0", true),
+		spegelPod("n1", false), // not Ready: no target
+		spegelPod("n3", true),
+		// n2: no Spegel pod at all
+	}
+	// Same labels in another namespace: not Spegel.
+	impostor := spegelPod("n2", true)
+	impostor.Metadata.Namespace = "default"
+	pods = append(pods, impostor)
+
+	c := cfg(t, func(c *Config) { c.RequireSpegel = true })
+	tbl := BuildNodeTable(nodes, uniform(100*GiB, "n0", "n1", "n2", "n3"), c, nil, SpegelNodes(pods, c), now)
+	eq(t, tbl["n1"].Why, "no-spegel")
+	eq(t, tbl["n2"].Why, "no-spegel")
+	eq(t, tbl["n3"].Eligible, true)
+
+	decisions, s := Plan(nodes, pods, ni("n0", "n1", "n2", "n3"), nil, uniform(100*GiB, "n0", "n1", "n2", "n3"), c, now)
+	eq(t, len(decisions), 1)
+	eq(t, decisions[0].Node, "n3")
+	eq(t, s.NodeIneligible["no-spegel"], 2)
+
+	// Off (Go default, for configs written before this option): no filter.
+	off := cfg(t)
+	eq(t, SpegelNodes(pods, off) == nil, true)
+}
+
+// A copy on a node whose Spegel pod is restarting still counts.
+func TestRequireSpegelKeepsExistingHolders(t *testing.T) {
+	nodes := []Node{node("n0", zone("z0")), node("n1", zone("z1")), node("n2", zone("z2"))}
+	pods := []Pod{pod("app:1", "n0"), pod("app:1", "n1"), spegelPod("n0", false), spegelPod("n1", true), spegelPod("n2", true)}
+	c := cfg(t, func(c *Config) { c.RequireSpegel = true })
+	decisions, s := Plan(nodes, pods, ni("n0", "n1", "n2"), nil, uniform(100*GiB, "n0", "n1", "n2"), c, now)
+	eq(t, s.ImagesUnderReplicated, 0)
+	eq(t, len(decisions), 0)
+}
+
+func TestRequireSpegelNeedsLabels(t *testing.T) {
+	c := Defaults()
+	c.RequireSpegel = true
+	c.SpegelPods.Labels = LabelSelector{}
+	if err := c.Validate(); err == nil {
+		t.Fatal("an empty Spegel selector must be rejected")
+	}
 }
 
 func distinctNodes(ds []Decision) int {

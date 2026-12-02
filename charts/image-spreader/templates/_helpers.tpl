@@ -72,6 +72,7 @@ Keys mirror the JSON tags of Config in internal/spreader/config.go.
   "dryRun" $s.dryRun
   "minCopies" (int $s.replication.minCopies)
   "maxPullsPerRun" (int $s.replication.maxPullsPerRun)
+  "maxInflightPerNode" (int $s.replication.maxInflightPerNode)
   "maxInflightPerZone" (int $s.replication.maxInflightPerZone)
   "zoneLabel" $s.replication.zoneLabel
   "throttleLabel" $s.replication.throttleLabel
@@ -87,6 +88,10 @@ Keys mirror the JSON tags of Config in internal/spreader/config.go.
   "excludeNodeTaints" ($s.nodes.excludeTaints | default list)
   "minNodeAgeMinutes" $s.nodes.minNodeAgeMinutes
   "requireKruiseDaemon" $s.nodes.requireKruiseDaemon
+  "requireSpegel" $s.nodes.requireSpegel
+  "spegelPods" (dict
+      "namespace" ($s.nodes.spegelPods.namespace | default .Values.namespaces.spegel.name)
+      "labels" ($s.nodes.spegelPods.labels | default dict))
   "skipTags" ($s.images.skipTags | default list)
   "includeImages" ($s.images.include | default list)
   "excludeImages" ($s.images.exclude | default list)
@@ -153,6 +158,9 @@ metadata:
 {{- end }}
 {{- if not (has $s.disk.source (list "prometheus" "none" "kubelet-summary")) }}
 {{- fail "spreader.disk.source must be one of: prometheus, none, kubelet-summary" }}
+{{- end }}
+{{- if and $s.nodes.requireSpegel (empty $s.nodes.spegelPods.labels) }}
+{{- fail "spreader.nodes.requireSpegel=true requires spreader.nodes.spegelPods.labels (or set requireSpegel=false, e.g. with k3s/RKE2 embedded Spegel)" }}
 {{- end }}
 {{- end -}}
 

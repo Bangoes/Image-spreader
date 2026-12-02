@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-02
+
+### Changed
+
+- **Default limits:** `replication.maxPullsPerRun` now defaults to `0` (no
+  limit, was 3) and the per-node in-flight limit, previously hard-coded to 1,
+  is the new `replication.maxInflightPerNode`, default `0` (no limit).
+  `maxInflightPerZone` (default 1) stays the only limit on by default and
+  also accepts `0`. To keep the 0.1.x behaviour, set `maxPullsPerRun: 3` and
+  `maxInflightPerNode: 1`.
+- Placement: when nodes tie on zone preference and projected disk usage, the
+  node with the fewest in-flight pulls wins, so pulls are spread before
+  stacking up on one node.
+- Spegel and kruise-daemon get identical placement by default:
+  `tolerations: [{operator: Exists}]` (hardcoded by the kruise chart for
+  kruise-daemon), same `nodeSelector` and `affinity` (shared YAML anchors).
+  NOTES.txt warns when they differ.
+- Least-privilege RBAC for the spreader: only `list` (+ `watch` in continuous
+  mode) on pods, nodes, NodeImages, and `list`/`create` on ImagePullJobs. The
+  unused `get` and `delete` verbs are gone.
+
+### Added
+
+- `spreader.nodes.requireSpegel` (default `true` in the chart, `false` when
+  absent from a config file): only nodes running a Ready Spegel pod
+  (`spreader.nodes.spegelPods`) receive copies. In continuous mode, a Spegel
+  pod becoming Ready triggers a pass.
+
 ## [0.1.1] - 2026-12-02
 
 ### Security

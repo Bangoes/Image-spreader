@@ -1,9 +1,19 @@
 {{- if and .Values.spreader.enabled .Values.spreader.rbac.create }}
-{{- $podNs := eq .Values.spreader.images.pullSecretImages "podNamespace" }}
-{{- /* continuous mode watches what it lists */ -}}
-{{- $read := ternary (list "get" "list" "watch") (list "get" "list") (eq .Values.spreader.mode "continuous") }}
-# Cluster-wide READ-ONLY inventory. Deliberately no `nodes/proxy` unless
-# spreader.disk.source=kubelet-summary (it grants kubelet API access, exec included).
+{{- $s := .Values.spreader }}
+{{- $podNs := eq $s.images.pullSecretImages "podNamespace" }}
+{{- $continuous := eq $s.mode "continuous" }}
+{{- /*
+Least privilege: exactly the API calls the binary makes (internal/spreader).
+  - list pods, nodes                 inventory, holders, Spegel pods (one list per pass)
+  - list nodeimages                  holders + kruise-daemon presence
+  - list, create imagepulljobs       in-flight pulls + new pulls (never get/update/delete:
+                                     finished jobs are garbage collected by OpenKruise TTL)
+  - watch on the three listed kinds  continuous mode only
+  - get nodes/proxy                  disk.source=kubelet-summary only
+API discovery (/apis/apps.kruise.io) needs no rule: it is granted to every
+authenticated user by the default system:discovery ClusterRole.
+*/ -}}
+{{- $read := ternary (list "list" "watch") (list "list") $continuous }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -16,8 +26,8 @@ rules:
     verbs: {{ toJson $read }}
   - apiGroups: ["apps.kruise.io"]
     resources: ["nodeimages"]
-    verbs: ["get", "list"]
-  {{- if eq .Values.spreader.disk.source "kubelet-summary" }}
+    verbs: ["list"]
+  {{- if eq $s.disk.source "kubelet-summary" }}
   # WARNING: nodes/proxy = full kubelet API (including exec/attach on every pod).
   - apiGroups: [""]
     resources: ["nodes/proxy"]
@@ -25,10 +35,10 @@ rules:
   {{- end }}
   {{- if $podNs }}
   # pullSecretImages=podNamespace: ImagePullJobs are created next to the pod
-  # that owns the imagePullSecrets.
+  # that owns the imagePullSecrets, in any namespace.
   - apiGroups: ["apps.kruise.io"]
     resources: ["imagepulljobs"]
-    verbs: {{ toJson (concat $read (list "create" "delete")) }}
+    verbs: {{ toJson (concat $read (list "create")) }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -58,7 +68,7 @@ metadata:
 rules:
   - apiGroups: ["apps.kruise.io"]
     resources: ["imagepulljobs"]
-    verbs: {{ toJson (concat $read (list "create" "delete")) }}
+    verbs: {{ toJson (concat $read (list "create")) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

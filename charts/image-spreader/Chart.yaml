@@ -5,8 +5,8 @@ description: >-
   so a P2P registry mirror (Spegel) can serve it after a reschedule instead of
   pulling it from the internet again. Bundles Spegel and OpenKruise (both optional).
 type: application
-version: 0.1.1
-appVersion: "0.1.1"
+version: 0.2.0
+appVersion: "0.2.0"
 kubeVersion: ">=1.27.0-0"
 keywords:
   - spegel

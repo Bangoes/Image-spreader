@@ -60,6 +60,11 @@ type ContainerImage struct {
 type Pod struct {
 	Metadata ObjectMeta `json:"metadata"`
 	Spec     PodSpec    `json:"spec"`
+	Status   PodStatus  `json:"status"`
+}
+
+type PodStatus struct {
+	Conditions []NodeCondition `json:"conditions"` // same {type, status} shape
 }
 
 type PodSpec struct {

@@ -52,17 +52,26 @@ type watchSpec struct {
 	triggerOnAdd bool
 }
 
-func podSig(raw json.RawMessage) (string, string, error) {
-	var p Pod
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return "", "", err
+// podSigFor returns the pod signature: node and images; plus readiness for
+// Spegel pods when requireSpegel is on (a Spegel pod becoming Ready makes
+// its node a possible target).
+func podSigFor(cfg *Config) func(json.RawMessage) (string, string, error) {
+	return func(raw json.RawMessage) (string, string, error) {
+		var p Pod
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return "", "", err
+		}
+		var imgs []string
+		for _, c := range append(append([]Container{}, p.Spec.Containers...), p.Spec.InitContainers...) {
+			imgs = append(imgs, c.Image)
+		}
+		sort.Strings(imgs)
+		sig := p.Spec.NodeName + "|" + strings.Join(imgs, ",")
+		if cfg.RequireSpegel && IsSpegelPod(&p, cfg) {
+			sig += fmt.Sprintf("|ready=%v", conditionTrue(p.Status.Conditions, "Ready"))
+		}
+		return p.Metadata.UID, sig, nil
 	}
-	var imgs []string
-	for _, c := range append(append([]Container{}, p.Spec.Containers...), p.Spec.InitContainers...) {
-		imgs = append(imgs, c.Image)
-	}
-	sort.Strings(imgs)
-	return p.Metadata.UID, p.Spec.NodeName + "|" + strings.Join(imgs, ","), nil
 }
 
 func nodeSig(raw json.RawMessage) (string, string, error) {
@@ -207,7 +216,7 @@ func (s *loopState) handler() http.Handler {
 func watchSpecs(cfg *Config, kruiseVersion string) []watchSpec {
 	specs := []watchSpec{
 		{name: "pods", path: "/api/v1/pods?fieldSelector=" + url.QueryEscape("status.phase=Running"),
-			sig: podSig, triggerOnAdd: true},
+			sig: podSigFor(cfg), triggerOnAdd: true},
 		{name: "nodes", path: "/api/v1/nodes", sig: nodeSig, triggerOnAdd: true},
 	}
 	if kruiseVersion != "" {

@@ -15,6 +15,17 @@ intercepts the creation of EVERY pod in the cluster with failurePolicy: Fail.
 If kruise-manager is down, no pod can be created. See README "Safety".
 {{- end }}
 {{- end }}
+{{- if and .Values.spegel.enabled .Values.kruise.enabled }}
+{{- $sp := .Values.spegel }}
+{{- $kd := .Values.kruise.daemon }}
+{{- if or (ne (toYaml $sp.affinity) (toYaml $kd.affinity)) (ne (toYaml $sp.nodeSelector) (toYaml $kd.nodeSelector)) (ne (toYaml $sp.tolerations) (toYaml (list (dict "operator" "Exists")))) }}
+
+WARNING: Spegel and kruise-daemon do not have the same placement
+(spegel.affinity / nodeSelector / tolerations vs kruise.daemon.*). On a node
+with kruise-daemon but no Spegel, copies are pulled from the upstream registry
+and cannot be served to peers. Align them (see values.yaml).
+{{- end }}
+{{- end }}
 {{- if eq .Values.spreader.disk.source "kubelet-summary" }}
 
 WARNING: disk.source=kubelet-summary grants the spreader `nodes/proxy`, i.e.

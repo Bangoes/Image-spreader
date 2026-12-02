@@ -48,13 +48,13 @@ spreader:
   #                ImagePullJobs and runs a pass a few seconds after a relevant
   #                change, plus every `continuous.resyncSeconds`. Serves
   #                /metrics (scrape it instead of using a Pushgateway).
-  # Both modes run the same pass with the same limits (maxPullsPerRun,
-  # per-node and per-zone in-flight caps).
+  # Both modes run the same pass with the same limits (replication.*).
   mode: scheduled
 
   # --- scheduled mode only ----------------------------------------------------
-  # Cron expression. Every run creates at most `maxPullsPerRun` pulls, so the
-  # time to converge is roughly (images below minCopies / maxPullsPerRun) runs.
+  # Cron expression. With `maxPullsPerRun` set, every run creates at most that
+  # many pulls, so converging takes about (images below minCopies /
+  # maxPullsPerRun) runs.
   schedule: "*/30 * * * *"
   # Optional IANA time zone for the schedule (CronJob spec.timeZone), e.g. "Etc/UTC".
   timeZone: ""
@@ -89,11 +89,19 @@ spreader:
   replication:
     # Minimum number of nodes that must hold each image.
     minCopies: 2
-    # Maximum number of new ImagePullJobs per run.
-    maxPullsPerRun: 3
-    # Maximum number of in-flight pulls per throttle domain (see throttleLabel).
-    # Unfinished jobs from previous runs count. There is also a hard limit of
-    # one in-flight pull per node.
+    # Limits on pulls; 0 = no limit. Unfinished jobs from previous runs count
+    # for the in-flight limits.
+    # Maximum number of new ImagePullJobs per run. 0: every image that can be
+    # placed is placed in a single run.
+    maxPullsPerRun: 0
+    # Maximum number of in-flight pulls per node. 0: a node may receive
+    # several pulls at once (they still respect the disk usage caps, and pulls
+    # are spread across nodes before stacking up on one). Set 1 for nodes
+    # whose disk cannot absorb parallel image unpacking (see README "Safety").
+    maxInflightPerNode: 0
+    # Maximum number of in-flight pulls per throttle domain (see
+    # throttleLabel). This is the remaining default limit: 1 pull at a time
+    # per zone / hypervisor / rack. 0 = no limit.
     maxInflightPerZone: 1
     # Node label defining failure domains. Nodes without it are their own zone.
     zoneLabel: topology.kubernetes.io/zone
@@ -163,6 +171,17 @@ spreader:
     # Only target nodes that have an OpenKruise NodeImage object, i.e. where
     # kruise-daemon runs.
     requireKruiseDaemon: true
+    # Only target nodes running a Ready Spegel pod: a copy on a node without
+    # Spegel cannot be served to its peers. Copies already on such a node
+    # still count (e.g. during a Spegel rolling update). Set false with an
+    # embedded Spegel that has no pods (k3s / RKE2 `embedded-registry`).
+    requireSpegel: true
+    # How to recognise the Spegel pods. namespace "" = namespaces.spegel.name.
+    # Labels must not be empty.
+    spegelPods:
+      namespace: ""
+      labels:
+        app.kubernetes.io/name: spegel
 
   disk:
     # Where to read node disk usage from:
@@ -303,6 +322,30 @@ spegel:
   enabled: true
   # Must equal `namespaces.spegel.name`.
   namespaceOverride: spegel
+  # --- Placement: IDENTICAL to kruise.daemon below ---------------------------
+  # Pulls are made by kruise-daemon and only use the P2P mirror where Spegel
+  # runs, so both DaemonSets must run on exactly the same nodes. The kruise
+  # chart hardcodes `tolerations: [{operator: Exists}]` for kruise-daemon, so
+  # Spegel gets the same. affinity/nodeSelector are shared through YAML anchors
+  # (&nodeAgentAffinity, &nodeAgentNodeSelector): if you override one of them
+  # in your own values file, override the other one too (NOTES.txt warns when
+  # they differ).
+  tolerations:
+    - operator: Exists
+  nodeSelector: &nodeAgentNodeSelector
+    kubernetes.io/os: linux
+  # Never on virtual nodes (no containerd to share).
+  affinity: &nodeAgentAffinity
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: type
+                operator: NotIn
+                values: ["virtual-kubelet"]
+              - key: eks.amazonaws.com/compute-type
+                operator: NotIn
+                values: ["fargate"]
   spegel:
     # Platform specific, see README "Platform matrix":
     #   kubeadm / vanilla / EKS AL2023 / Bottlerocket: /etc/containerd/certs.d
@@ -388,19 +431,11 @@ kruise:
       limits:
         cpu: 100m
         memory: 128Mi
-    # kruise-daemon tolerates every taint (hardcoded in the kruise chart), so it
-    # also runs on control-plane nodes where they exist. Exclude virtual nodes:
-    affinity:
-      nodeAffinity:
-        requiredDuringSchedulingIgnoredDuringExecution:
-          nodeSelectorTerms:
-            - matchExpressions:
-                - key: type
-                  operator: NotIn
-                  values: ["virtual-kubelet"]
-                - key: eks.amazonaws.com/compute-type
-                  operator: NotIn
-                  values: ["fargate"]
+    # --- Placement: IDENTICAL to spegel above ---------------------------------
+    # Tolerations are hardcoded to `[{operator: Exists}]` by the kruise chart
+    # (so kruise-daemon also runs on control-plane nodes); Spegel uses the same.
+    nodeSelector: *nodeAgentNodeSelector
+    affinity: *nodeAgentAffinity
     # Private registries without imagePullSecrets (e.g. ECR through the node
     # IAM role): see README "EKS" and `kruiseCredentialProvider` below.
     credentialProvider:
