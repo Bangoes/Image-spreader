@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-16
+
+### Security
+
+- Build with Go 1.27.5 (was 1.27.4): fixes GO-2026-7038 (`encoding/json`),
+  GO-2026-7049 and GO-2026-7051 (`net/http`) and GO-2026-7052 (HTTP/2),
+  reachable from the API client, the watch streams and the continuous-mode
+  HTTP server.
+
+### Note
+
+- The `v0.3.1` tag has no published image: its CI run was stopped by
+  `govulncheck` on the vulnerabilities above. 0.3.2 contains the 0.3.1 fix
+  below.
+
 ## [0.3.1] - 2026-12-16
 
 ### Fixed
