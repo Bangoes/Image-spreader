@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-16
+
+### Fixed
+
+- The Kubernetes client now retries transient API errors instead of failing
+  the whole run. Reads (GET/LIST) are retried on 429, 500, 502, 503, 504 and
+  transport errors; writes (POST) only on 429, where the server guarantees
+  nothing was processed. The delay is the server's `Retry-After` when given,
+  else exponential backoff from 500 ms, capped at 10 s; at most 5 attempts.
+  Seen in production: the API server answers `429 storage is
+  (re)initializing` while a watch cache rebuilds (after an apiserver restart
+  or an etcd hiccup), and a scheduled run died on its very first LIST.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
