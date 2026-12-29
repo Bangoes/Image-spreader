@@ -52,7 +52,8 @@ access to the kubelet API of every node (including exec into any pod).
 {{- end }}
 
    Lines starting with "[DRY-RUN] PULL" are the pulls that WOULD be created.
-   "SKIP" lines explain why an image cannot be placed (disk caps, zone throttling...).
+   "SKIP" lines explain why an image cannot be placed (disk caps, excluded nodes...).
+   "DEFER" lines are images only waiting for a free pull slot (in-flight limits).
 {{- if .Values.spreader.dryRun }}
 
 3. When the decisions look right, disable dry-run:

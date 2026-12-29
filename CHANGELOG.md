@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- `image_spreader_images_deferred` metric and `DEFER` log lines: under-replicated
+  images that only wait for a free pull slot (a node satisfies every
+  constraint but `maxInflightPerNode` / `maxInflightPerZone` holds it back, or
+  `maxPullsPerRun` was reached, reason `run-limit`). A later run places them.
+- `images_deferred` in the summary log line.
+- `nodes.preferWorkers` (default `false`): rank control-plane nodes after
+  workers, after zone spreading. Control-plane nodes, with their small and
+  mostly empty disks, otherwise tend to win the disk usage ratio.
+- Dashboard: "Blocked images" and "Deferred images" stats, and both series in
+  "Replication over time".
+
+### Changed
+
+- `image_spreader_images_unplaceable` now counts only **blocked** images
+  (`SKIP` lines). Images held back by in-flight limits are no longer counted
+  there, so a throttled pass no longer looks like a problem. Images not
+  reached because of `maxPullsPerRun` were not reported at all; they are now
+  deferred.
+- In-flight limits are checked after the other constraints, so `node-busy`
+  and `zone-busy` in the rejection reasons mean that the node is otherwise
+  suitable. Placement decisions are unchanged.
+
 ## [0.3.2] - 2026-12-16
 
 ### Security

@@ -41,6 +41,7 @@ type Config struct {
 	AllowControlPlane      bool     `json:"allowControlPlane"`
 	ControlPlaneMaxImageMB float64  `json:"controlPlaneMaxImageMB"`
 	ControlPlaneMaxUsage   float64  `json:"controlPlaneMaxUsage"`
+	PreferWorkers          bool     `json:"preferWorkers"`
 	WorkerMaxUsage         float64  `json:"workerMaxUsage"`
 	// {label: value}; value "" (or "*") means "label exists".
 	ExcludeNodeLabels LabelSelector `json:"excludeNodeLabels"`

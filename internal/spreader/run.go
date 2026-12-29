@@ -175,7 +175,11 @@ func Run(cfgIn *Config, c Client) (*Summary, error) {
 	}
 	for _, u := range s.Unplaceable {
 		reasons, _ := json.Marshal(u.Reasons)
-		Logf("SKIP %s on %v: no target satisfies the constraints %s", u.Key, u.Holders, reasons)
+		if u.Deferred {
+			Logf("DEFER %s on %v: waiting for a free pull slot %s", u.Key, u.Holders, reasons)
+		} else {
+			Logf("SKIP %s on %v: no target satisfies the constraints %s", u.Key, u.Holders, reasons)
+		}
 	}
 
 	prefix := ""

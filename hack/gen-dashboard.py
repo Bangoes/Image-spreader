@@ -150,18 +150,23 @@ panels = [
     # /metrics endpoint (continuous mode); max() works with either job label.
     row("Image replication (image-spreader: Pushgateway or continuous-mode /metrics)", 31),
     stat("Images below minCopies",
-         'max(image_spreader_images_still_under_replicated)', gp(0, 32, 5, 5), decimals=0,
+         'max(image_spreader_images_still_under_replicated)', gp(0, 32, 4, 5), decimals=0,
          thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1},
                      {"color": "red", "value": 20}],
          desc="Images of running pods still cached on fewer than minCopies nodes after the last run "
               "(in dry-run mode, after the SIMULATED pulls)."),
-    stat("Images tracked", 'max(image_spreader_images_tracked)', gp(5, 32, 4, 5), decimals=0),
-    stat("Unplaceable images", 'max(image_spreader_images_unplaceable)', gp(9, 32, 4, 5), decimals=0,
-         thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
-         desc="Under-replicated images for which no node could take a copy in the last run. "
-              "Includes images only waiting for a free slot (node-busy / zone-busy: they are placed "
-              "by a later run) as well as blocked ones (disk caps, excluded or ineligible nodes). "
-              "The SKIP lines of the logs give the reasons."),
+    stat("Images tracked", 'max(image_spreader_images_tracked)', gp(4, 32, 3, 5), decimals=0),
+    stat("Blocked images", 'max(image_spreader_images_unplaceable)', gp(7, 32, 3, 5), decimals=0,
+         thresholds=[{"color": "green", "value": None}, {"color": "red", "value": 1}],
+         desc="Under-replicated images no node can take: disk caps, excluded or ineligible nodes, "
+              "no new zone for minZones. Waiting does not help: free disk space, add nodes or "
+              "change the config. The SKIP lines of the logs give the reasons."),
+    stat("Deferred images", 'max(image_spreader_images_deferred)', gp(10, 32, 3, 5), decimals=0,
+         thresholds=[{"color": "green", "value": None}, {"color": "blue", "value": 1}],
+         desc="Under-replicated images only waiting for a free pull slot: a node satisfies every "
+              "constraint but is held back by maxInflightPerNode / maxInflightPerZone, or "
+              "maxPullsPerRun was reached. A later run places them. The DEFER lines of the logs "
+              "give the reasons."),
     stat("Time since last run", 'time() - max(image_spreader_last_run_timestamp_seconds)',
          gp(13, 32, 4, 5), unit="s",
          thresholds=[{"color": "green", "value": None}, {"color": "orange", "value": 3600},
@@ -180,7 +185,9 @@ panels = [
        [target('max(image_spreader_images_under_replicated)', "below minCopies (start of run)"),
         target('max(image_spreader_images_still_under_replicated)', "below minCopies (end of run)", ref="B"),
         target('max(image_spreader_pulls_created)', "pulls created", ref="C"),
-        target('max(image_spreader_pulls_inflight)', "pulls in flight", ref="D")],
+        target('max(image_spreader_pulls_inflight)', "pulls in flight", ref="D"),
+        target('max(image_spreader_images_unplaceable)', "blocked", ref="E"),
+        target('max(image_spreader_images_deferred)', "deferred", ref="F")],
        gp(0, 37, 24, 8),
        desc="Gauges of the LAST run: in continuous mode they keep their value between passes."),
 

@@ -45,6 +45,7 @@ spec:
             summary: Some images stay below the minimum number of cached copies
             description: >-
               {{ "{{ $value }}" }} image(s) are still cached on fewer than
-              {{ .Values.spreader.replication.minCopies }} nodes. Look for "SKIP" lines in the
-              spreader logs (disk caps, zone throttling, ineligible nodes).
+              {{ .Values.spreader.replication.minCopies }} nodes. "SKIP" lines in the spreader
+              logs are blocked images (disk caps, excluded or ineligible nodes); "DEFER" lines
+              only wait for a free pull slot (in-flight limits, maxPullsPerRun).
 {{- end }}

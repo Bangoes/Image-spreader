@@ -434,8 +434,58 @@ func TestPerNodeLimit(t *testing.T) {
 	c := cfg(t, func(c *Config) { c.MaxInflightPerNode, c.MaxInflightPerZone = 2, 0 })
 	decisions, s := Plan(nodes, pods, ni("n0", "n1"), nil, uniform(100*GiB, "n0", "n1"), c, now)
 	eq(t, len(decisions), 2)
-	eq(t, s.ImagesUnplaceable, 1)
+	// n1 is only busy: the image is deferred, not blocked.
+	eq(t, s.ImagesUnplaceable, 0)
+	eq(t, s.ImagesDeferred, 1)
 	eq(t, s.Unplaceable[0].Reasons["node-busy"], 1)
+	eq(t, s.Unplaceable[0].Deferred, true)
+}
+
+// A node that is busy AND too full must count as disk-usage-cap: the image is
+// blocked, waiting for a slot would not help.
+func TestBusyNodeOverDiskCapIsBlocked(t *testing.T) {
+	nodes := []Node{node("n0", zone("z0")), node("n1", zone("z1"))}
+	pods := []Pod{pod("a:1", "n0")}
+	c := cfg(t, func(c *Config) { c.MaxInflightPerNode = 1 })
+	disk := map[string]DiskUsage{"n0": {10 * GiB, 100 * GiB}, "n1": {99 * GiB, 100 * GiB}}
+	jobs := []ImagePullJob{{Spec: ImagePullJobSpec{Image: "other:1", Selector: NodeSelector{Names: []string{"n1"}}}}}
+	_, s := Plan(nodes, pods, ni("n0", "n1"), jobs, disk, c, now)
+	eq(t, s.ImagesUnplaceable, 1)
+	eq(t, s.ImagesDeferred, 0)
+	eq(t, s.Unplaceable[0].Reasons, map[string]int{"disk-usage-cap": 1})
+}
+
+func TestRunLimitDefersTheRest(t *testing.T) {
+	nodes := []Node{node("n0", zone("z0")), node("n1", zone("z1"))}
+	pods := []Pod{pod("a:1", "n0"), pod("b:1", "n0"), pod("c:1", "n0")}
+	c := cfg(t, func(c *Config) { c.MaxPullsPerRun, c.MaxInflightPerZone = 1, 0 })
+	decisions, s := Plan(nodes, pods, ni("n0", "n1"), nil, uniform(100*GiB, "n0", "n1"), c, now)
+	eq(t, len(decisions), 1)
+	eq(t, s.ImagesDeferred, 2)
+	eq(t, s.ImagesUnplaceable, 0)
+	eq(t, s.Unplaceable[0].Reasons, map[string]int{"run-limit": 1})
+	if !strings.Contains(RenderMetrics(s, false, true, now), "image_spreader_images_deferred 2\n") {
+		t.Error("images_deferred metric missing")
+	}
+}
+
+func TestPreferWorkers(t *testing.T) {
+	s := newSelection()
+	// 100 MiB: cp has the lowest ratio (~0.26) and wins by default
+	// (TestSmallImageMayGoToControlPlane); with preferWorkers, b1 (other zone).
+	c := cfg(t, func(c *Config) { c.PreferWorkers = true })
+	target, _ := ChooseTarget(set("a1"), 100*MiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
+	eq(t, target, "b1")
+	// Zone first: with only the control plane in a new zone, it still wins.
+	s.nodes = s.nodes[:2:2]
+	s.nodes = append(s.nodes, node("cp", zone("z3"), cp()))
+	target, _ = ChooseTarget(set("a1"), 100*MiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
+	eq(t, target, "cp")
+	// Workers only full: the control plane still takes the copy.
+	s = newSelection()
+	s.disk["a2"], s.disk["b1"] = DiskUsage{99 * GiB, 100 * GiB}, DiskUsage{99 * GiB, 100 * GiB}
+	target, _ = ChooseTarget(set("a1"), 100*MiB, s.table(c), map[string]int{}, map[string]int{}, c, ZoneByPreference)
+	eq(t, target, "cp")
 }
 
 // With no disk data every ratio is 0: pulls must still be spread, not all

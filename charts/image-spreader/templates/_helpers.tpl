@@ -82,6 +82,7 @@ Keys mirror the JSON tags of Config in internal/spreader/config.go.
   "allowControlPlane" $s.nodes.allowControlPlane
   "controlPlaneMaxImageMB" $s.nodes.controlPlaneMaxImageMB
   "controlPlaneMaxUsage" $s.nodes.controlPlaneMaxUsage
+  "preferWorkers" $s.nodes.preferWorkers
   "workerMaxUsage" $s.nodes.workerMaxUsage
   "excludeNodeLabels" ($s.nodes.excludeLabels | default dict)
   "includeNodeLabels" ($s.nodes.includeLabels | default dict)

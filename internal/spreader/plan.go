@@ -76,11 +76,29 @@ type Decision struct {
 	Holders     []string
 }
 
-// Unplaceable is an under-replicated image no node could receive.
+// Unplaceable is an under-replicated image that got no pull in this run.
+// Deferred means it only waits for a free slot: some node satisfies every
+// constraint but is held back by an in-flight limit (node-busy, zone-busy),
+// or maxPullsPerRun was reached (run-limit). A later run places it. Otherwise
+// it is blocked: no node satisfies the constraints (disk caps, exclusions,
+// ineligible nodes) and only a change to the cluster or the config helps.
 type Unplaceable struct {
-	Key     string         `json:"key"`
-	Holders []string       `json:"holders"`
-	Reasons map[string]int `json:"reasons"`
+	Key      string         `json:"key"`
+	Holders  []string       `json:"holders"`
+	Reasons  map[string]int `json:"reasons"`
+	Deferred bool           `json:"deferred"`
+}
+
+// throttleReasons are the rejection reasons that only mean "not now".
+var throttleReasons = []string{"node-busy", "zone-busy", "run-limit"}
+
+func onlyWaiting(reasons map[string]int) bool {
+	for _, r := range throttleReasons {
+		if reasons[r] > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Summary of a run. JSON names are those of the log summary line.
@@ -89,6 +107,7 @@ type Summary struct {
 	ImagesUnderReplicated      int            `json:"images_under_replicated"`
 	ImagesStillUnderReplicated int            `json:"images_still_under_replicated"`
 	ImagesUnplaceable          int            `json:"images_unplaceable"`
+	ImagesDeferred             int            `json:"images_deferred"`
 	PullsPlanned               int            `json:"pulls_planned"`
 	PullsCreated               int            `json:"pulls_created"`
 	PullsInflight              int            `json:"pulls_inflight"`
@@ -448,6 +467,7 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 	}
 	type cand struct {
 		zoneKey bool
+		cp      bool // control-plane node, ranked after workers with preferWorkers
 		ratio   float64
 		busy    int // in-flight pulls on the node: spreads pulls when ratios tie
 		name    string
@@ -456,6 +476,9 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 	less := func(a, b *cand) bool {
 		if a.zoneKey != b.zoneKey {
 			return !a.zoneKey
+		}
+		if a.cp != b.cp {
+			return !a.cp
 		}
 		if a.ratio != b.ratio {
 			return a.ratio < b.ratio
@@ -472,14 +495,6 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 		}
 		if !i.Eligible {
 			reasons[i.Why]++
-			continue
-		}
-		if cfg.MaxInflightPerNode > 0 && inflight[name] >= cfg.MaxInflightPerNode {
-			reasons["node-busy"]++
-			continue
-		}
-		if cfg.MaxInflightPerZone > 0 && domains[i.Domain] >= cfg.MaxInflightPerZone {
-			reasons["zone-busy"]++
 			continue
 		}
 		limit := cfg.WorkerMaxUsage
@@ -503,6 +518,16 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 			reasons["same-zone"]++
 			continue
 		}
+		// In-flight limits last: node-busy and zone-busy then mean that the
+		// node satisfies every other constraint (the image is only deferred).
+		if cfg.MaxInflightPerNode > 0 && inflight[name] >= cfg.MaxInflightPerNode {
+			reasons["node-busy"]++
+			continue
+		}
+		if cfg.MaxInflightPerZone > 0 && domains[i.Domain] >= cfg.MaxInflightPerZone {
+			reasons["zone-busy"]++
+			continue
+		}
 		zoneKey := false
 		switch {
 		case rule != ZoneByPreference || cfg.ZonePreference == "prefer":
@@ -512,7 +537,7 @@ func ChooseTarget(have Set, sizeBytes int64, table map[string]*NodeInfo, infligh
 		}
 		// Projected usage RATIO, not absolute free space: otherwise big
 		// nodes would always win over small ones.
-		c := &cand{zoneKey, math.Round(ratio*1e4) / 1e4, inflight[name], name}
+		c := &cand{zoneKey, i.ControlPlane && cfg.PreferWorkers, math.Round(ratio*1e4) / 1e4, inflight[name], name}
 		if best == nil || less(c, best) {
 			best = c
 		}
@@ -572,10 +597,12 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 	var decisions []Decision
 	var unplaceable []Unplaceable
 	for _, key := range under {
-		if cfg.MaxPullsPerRun > 0 && len(decisions) >= cfg.MaxPullsPerRun {
-			break
-		}
 		have := PeerHolders(holders[key], table)
+		if cfg.MaxPullsPerRun > 0 && len(decisions) >= cfg.MaxPullsPerRun {
+			unplaceable = append(unplaceable, Unplaceable{Key: key, Holders: have.Sorted(),
+				Reasons: map[string]int{"run-limit": 1}, Deferred: true})
+			continue
+		}
 		size := sizes[key]
 		if size == 0 {
 			size = int64(cfg.DefaultImageMB * MiB)
@@ -592,7 +619,8 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 		}
 		target, reasons := ChooseTarget(have, size, table, inflight, domains, cfg, rule)
 		if target == "" {
-			unplaceable = append(unplaceable, Unplaceable{Key: key, Holders: have.Sorted(), Reasons: reasons})
+			unplaceable = append(unplaceable, Unplaceable{Key: key, Holders: have.Sorted(), Reasons: reasons,
+				Deferred: onlyWaiting(reasons)})
 			continue
 		}
 		t := table[target]
@@ -610,7 +638,6 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 	s := &Summary{
 		ImagesTracked:         len(wanted),
 		ImagesUnderReplicated: len(under),
-		ImagesUnplaceable:     len(unplaceable),
 		PullsPlanned:          len(decisions),
 		NodesTotal:            len(table),
 		Skipped:               map[string]int{},
@@ -618,6 +645,13 @@ func Plan(nodes []Node, pods []Pod, nodeImages []NodeImage, jobs []ImagePullJob,
 		MinCopies:             cfg.MinCopies,
 		MinZones:              cfg.MinZones,
 		Unplaceable:           unplaceable,
+	}
+	for _, u := range unplaceable {
+		if u.Deferred {
+			s.ImagesDeferred++
+		} else {
+			s.ImagesUnplaceable++
+		}
 	}
 	if cfg.Metrics.PerImage {
 		s.Images = imageCopies(wanted, cached, jobs, decisions, table)

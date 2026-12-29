@@ -162,8 +162,15 @@ Every run (by default every 30 minutes) does the following:
      (default 75%), or `controlPlaneMaxUsage` (65%) for control-plane nodes.
      Control-plane nodes only get images smaller than `controlPlaneMaxImageMB`.
    - Sorting: first by zone (`zonePreference`, by default a zone that does
-     not hold the image yet), then by the lowest projected usage **ratio**
+     not hold the image yet), then workers before control-plane nodes when
+     `preferWorkers` is set, then by the lowest projected usage **ratio**
      (not absolute free space, which would always favour the largest nodes).
+   - An image that gets no target is either **blocked** (no node satisfies
+     the constraints: `SKIP` in the logs, `image_spreader_images_unplaceable`)
+     or **deferred** (a node qualifies but an in-flight limit or
+     `maxPullsPerRun` holds it back: `DEFER`, `image_spreader_images_deferred`).
+     Deferred images are placed by a later run; blocked ones need free disk
+     space, more nodes or a config change.
 4. **Throttling.** It allows at most `maxInflightPerZone` (1) in-flight pulls
    per zone, counting unfinished jobs from earlier runs. Two optional limits
    are off by default (`0` = no limit): `maxPullsPerRun` (new jobs per run) and
@@ -569,7 +576,8 @@ Example output:
 2026-01-01T10:00:02Z 212 images tracked, 41 below 2 copies, 0 pull(s) in flight, 9/9 nodes eligible; skipped: mutable-tag=7, digest-only=3, pull-secret=2, filtered=0
 2026-01-01T10:00:02Z [DRY-RUN] PULL docker.io/example/big-app:4.2.0 (1840 MiB, ~5.4 GiB on disk) -> node-b2 (already on [node-a1])
 2026-01-01T10:00:02Z [DRY-RUN] PULL ghcr.io/example/api:1.9.3 (420 MiB, ~1.2 GiB on disk) -> node-c1 (already on [node-b1])
-2026-01-01T10:00:02Z SKIP quay.io/example/huge:7 on [node-a1]: no target satisfies the constraints {"disk-usage-cap": 6, "zone-busy": 2}
+2026-01-01T10:00:02Z SKIP quay.io/example/huge:7 on [node-a1]: no target satisfies the constraints {"disk-usage-cap": 6, "too-big-for-control-plane": 2}
+2026-01-01T10:00:02Z DEFER ghcr.io/example/worker:2.0 on [node-c2]: waiting for a free pull slot {"zone-busy": 3}
 2026-01-01T10:00:02Z done: 2 pull(s) simulated, 39 image(s) still below 2 copies
 {"dryRun":true,"images_tracked":212,...}
 ```
@@ -620,6 +628,7 @@ validated by `values.schema.json`. The most important ones:
 | `spreader.nodes.workerMaxUsage` | `0.75` | Max projected disk usage on workers |
 | `spreader.nodes.allowControlPlane` | `true` | Control-plane nodes may receive small images |
 | `spreader.nodes.controlPlaneMaxImageMB` / `controlPlaneMaxUsage` | `700` / `0.65` | Control-plane limits |
+| `spreader.nodes.preferWorkers` | `false` | Rank control-plane nodes after workers (zone spreading still first) |
 | `spreader.nodes.excludeLabels` | Fargate, virtual-kubelet | Never targets, never counted as holders |
 | `spreader.nodes.excludeTargetLabels` | `{}` | Never targets, but still counted as holders (weak disk/link nodes) |
 | `spreader.nodes.requireSpegel` / `spegelPods` | `true` / `app.kubernetes.io/name: spegel` | Only nodes with a Ready Spegel pod receive copies |
@@ -690,7 +699,8 @@ scrape; in continuous mode it serves `/metrics`. Three ways to export metrics:
    | `image_spreader_images_tracked` | Images of running pods considered |
    | `image_spreader_images_under_replicated` | Below `minCopies` at start of run |
    | `image_spreader_images_still_under_replicated` | Below `minCopies` after this run's (planned) pulls |
-   | `image_spreader_images_unplaceable` | No node satisfied the constraints |
+   | `image_spreader_images_unplaceable` | Blocked: no node satisfies the constraints (`SKIP` lines) |
+   | `image_spreader_images_deferred` | Deferred: only waiting for a free pull slot (`DEFER` lines) |
    | `image_spreader_pulls_created` / `_planned` / `_inflight` | Pull activity |
    | `image_spreader_images_skipped{reason}` | Skipped references by reason |
    | `image_spreader_nodes_eligible` | Nodes allowed to receive copies |

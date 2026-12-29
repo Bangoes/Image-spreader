@@ -75,7 +75,9 @@ func RenderMetrics(s *Summary, dryRun, success bool, now time.Time) string {
 	g("image_spreader_images_still_under_replicated", s.ImagesStillUnderReplicated,
 		"Images below minCopies after this run's planned pulls.", "")
 	g("image_spreader_images_unplaceable", s.ImagesUnplaceable,
-		"Under-replicated images for which no node satisfied the constraints.", "")
+		"Under-replicated images blocked: no node satisfies the constraints (disk caps, exclusions, ineligible nodes).", "")
+	g("image_spreader_images_deferred", s.ImagesDeferred,
+		"Under-replicated images only waiting for a free pull slot (in-flight limits, maxPullsPerRun).", "")
 	g("image_spreader_pulls_created", s.PullsCreated, "ImagePullJobs created by the last run (0 in dry-run).", "")
 	g("image_spreader_pulls_planned", s.PullsPlanned, "Pulls decided by the last run.", "")
 	g("image_spreader_pulls_inflight", s.PullsInflight, "Unfinished ImagePullJobs at the start of the run.", "")

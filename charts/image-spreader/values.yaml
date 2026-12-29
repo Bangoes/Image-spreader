@@ -147,6 +147,11 @@ spreader:
     allowControlPlane: true
     controlPlaneMaxImageMB: 700
     controlPlaneMaxUsage: 0.65
+    # Rank control-plane nodes after workers: they only get a copy when no
+    # worker in an equally good zone can take it (zone spreading still comes
+    # first). By default they compete on disk usage ratio like any node, and
+    # their small, often empty disks tend to win.
+    preferWorkers: false
     # Keep this BELOW the kubelet imageGCHighThresholdPercent (default 85%),
     # otherwise image GC deletes exactly the unused copies we just pulled.
     workerMaxUsage: 0.75
