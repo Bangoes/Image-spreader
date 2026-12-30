@@ -33,6 +33,9 @@ listeners ──► gate ──► queue ──► engine (rules) ──► find
 }
 ```
 
+All the tests of one condition look at the same value: on a list of ports, `{"field": "ports", "min": 30000, "max": 32767}` asks
+for one port between the two.
+
 A program that uses the module knows neither the rules nor their number. [`rule/config.go`](rule/config.go) describes every
 key.
 

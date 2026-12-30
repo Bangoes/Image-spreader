@@ -46,34 +46,42 @@ func names(list []Finding) string {
 }
 
 func TestConditions(t *testing.T) {
-	data := event.Fields{"verb": "get", "code": 403, "write": false, "tags": []string{"a", "b"}, "ip": "10.1.2.3", "name": "ci-prod", "empty": "", "replicas": "50", "nan": "NaN"}
+	data := event.Fields{"verb": "get", "code": 403, "write": false, "tags": []string{"a", "b"}, "ip": "10.1.2.3", "name": "ci-prod", "empty": "", "replicas": "50", "nan": "NaN", "ports": []string{"80", "40000"}, "images": []string{"docker.io/a:1", "ghcr.io/b:latest"}}
 	for condition, want := range map[string]bool{
-		`{"field":"verb","is":"get"}`:                                             true,
-		`{"field":"verb","is":["list","watch"]}`:                                  false,
-		`{"field":"verb","is":["$reads"]}`:                                        true,
-		`{"field":"code","is":403}`:                                               true,
-		`{"field":"code","min":400}`:                                              true,
-		`{"field":"code","min":400,"max":402}`:                                    false,
-		`{"field":"replicas","min":10,"max":50}`:                                  true,
-		`{"field":"nan","max":50}`:                                                false,
-		`{"field":"name","min":0}`:                                                false,
-		`{"field":"write","is":false}`:                                            true,
-		`{"field":"tags","is":"b"}`:                                               true,
-		`{"field":"tags","is":"c"}`:                                               false,
-		`{"field":"ip","cidr":["192.0.2.0/24","10.0.0.0/8"]}`:                     true,
-		`{"field":"verb","cidr":"10.0.0.0/8"}`:                                    false,
-		`{"field":"name","like":"ci-*"}`:                                          true,
-		`{"field":"name","like":"ci"}`:                                            false,
-		`{"field":"name","like":["$none"]}`:                                       false,
-		`{"field":"name","prefix":["x","ci-"]}`:                                   true,
-		`{"field":"name","contains":"pro"}`:                                       true,
-		`{"field":"name","regexp":"^ci-(prod|dev)$"}`:                             true,
-		`{"field":"absent","is":""}`:                                              false,
-		`{"field":"absent","exists":false}`:                                       true,
-		`{"field":"empty","exists":true}`:                                         false,
-		`{"not":{"field":"absent","is":"x"}}`:                                     true,
-		`{"any":[{"field":"verb","is":"x"},{"field":"code","is":"403"}]}`:         true,
-		`{"all":[{"field":"verb","is":"get"},{"not":{"field":"tags","is":"a"}}]}`: false,
+		`{"field":"verb","is":"get"}`:                                                 true,
+		`{"field":"verb","is":["list","watch"]}`:                                      false,
+		`{"field":"verb","is":["$reads"]}`:                                            true,
+		`{"field":"code","is":403}`:                                                   true,
+		`{"field":"code","min":400}`:                                                  true,
+		`{"field":"code","min":400,"max":402}`:                                        false,
+		`{"field":"replicas","min":10,"max":50}`:                                      true,
+		`{"field":"nan","max":50}`:                                                    false,
+		`{"field":"name","min":0}`:                                                    false,
+		`{"field":"ports","min":30000,"max":32767}`:                                   false,
+		`{"field":"ports","min":30000,"max":40000}`:                                   true,
+		`{"all":[{"field":"ports","min":30000},{"field":"ports","max":100}]}`:         true,
+		`{"field":"images","prefix":"docker.io/","contains":":latest"}`:               false,
+		`{"field":"images","prefix":"ghcr.io/","contains":":latest"}`:                 true,
+		`{"field":"images","is":["docker.io/a:1","x"],"contains":":latest"}`:          false,
+		`{"field":"images","is":["docker.io/a:1","x"],"contains":":1","exists":true}`: true,
+		`{"field":"images","is":"docker.io/a:1","exists":false}`:                      false,
+		`{"field":"write","is":false}`:                                                true,
+		`{"field":"tags","is":"b"}`:                                                   true,
+		`{"field":"tags","is":"c"}`:                                                   false,
+		`{"field":"ip","cidr":["192.0.2.0/24","10.0.0.0/8"]}`:                         true,
+		`{"field":"verb","cidr":"10.0.0.0/8"}`:                                        false,
+		`{"field":"name","like":"ci-*"}`:                                              true,
+		`{"field":"name","like":"ci"}`:                                                false,
+		`{"field":"name","like":["$none"]}`:                                           false,
+		`{"field":"name","prefix":["x","ci-"]}`:                                       true,
+		`{"field":"name","contains":"pro"}`:                                           true,
+		`{"field":"name","regexp":"^ci-(prod|dev)$"}`:                                 true,
+		`{"field":"absent","is":""}`:                                                  false,
+		`{"field":"absent","exists":false}`:                                           true,
+		`{"field":"empty","exists":true}`:                                             false,
+		`{"not":{"field":"absent","is":"x"}}`:                                         true,
+		`{"any":[{"field":"verb","is":"x"},{"field":"code","is":"403"}]}`:             true,
+		`{"all":[{"field":"verb","is":"get"},{"not":{"field":"tags","is":"a"}}]}`:     false,
 	} {
 		e := engine(t, `{"scores":{"low":1},"lists":{"reads":["get","list"],"none":[]},"rules":[{"id":"r","events":["x"],"severity":"low","when":[`+condition+`]}]}`, nil)
 		if got := len(e.Handle(on("x", data))) == 1; got != want {
@@ -243,6 +251,9 @@ func TestIndexFindsTheSame(t *testing.T) {
 			yes := r.IntN(2) == 0
 			return Condition{Field: field(), Exists: &yes}
 		}
+		if r.IntN(4) == 0 { // Two tests on the same value.
+			return Condition{Field: field(), Is: Values{value(), value()}, Contains: Values{value(), value()}}
+		}
 		return Condition{Field: field(), Is: Values{value(), value()}}
 	}
 	matched := 0
@@ -346,6 +357,9 @@ func TestDistinctInDisorder(t *testing.T) {
 		"on both sides, not in 1m":     {[]time.Duration{0, 100 * time.Second, 50 * time.Second}, 0},
 		"backwards, but close":         {[]time.Duration{20 * time.Second, 10 * time.Second, 0}, 1},
 		"older than any log in flight": {[]time.Duration{0, time.Second, time.Hour, 2 * time.Second}, 0},
+		"after a clock that was ahead": {[]time.Duration{time.Hour, 0, time.Second, 2 * time.Second}, 1},
+		"long after such a clock":      {[]time.Duration{time.Hour, 30 * time.Minute, 30*time.Minute + time.Second, 30*time.Minute + 2*time.Second}, 1},
+		"a log that is 15m late":       {[]time.Duration{15 * time.Minute, 0, 15*time.Minute + time.Second, time.Second, 15*time.Minute + 2*time.Second, 2 * time.Second}, 1},
 	} {
 		e, got := engine(t, text, nil), 0
 		for i, at := range c.at {
@@ -355,6 +369,29 @@ func TestDistinctInDisorder(t *testing.T) {
 		}
 		if got != c.want {
 			t.Errorf("%s: %d findings, want %d", name, got, c.want)
+		}
+	}
+}
+
+// The same value may come again, from a log that is read late or from a clock that was ahead.
+func TestDistinctValueAgain(t *testing.T) {
+	const text = `{"rules":[{"id":"r","events":["*"],"score":1,"distinct":{"field":"{what}","count":3,"within":"1m"}}]}`
+	for name, c := range map[string][]struct {
+		what string
+		at   time.Duration
+	}{
+		"read late":        {{"a", 2 * time.Minute}, {"a", 0}, {"b", 121 * time.Second}, {"c", 122 * time.Second}},
+		"a clock ahead":    {{"a", time.Hour}, {"a", 0}, {"b", time.Second}, {"c", 2 * time.Second}},
+		"old, with others": {{"a", 5 * time.Minute}, {"b", 0}, {"c", time.Second}, {"a", 2 * time.Second}},
+	} {
+		e, got := engine(t, text, nil), 0
+		for _, one := range c {
+			ev := on("x", event.Fields{"what": one.what})
+			ev.Time = noon.Add(one.at)
+			got += len(e.Handle(ev))
+		}
+		if got != 1 {
+			t.Errorf("%s: %d findings, want 1", name, got)
 		}
 	}
 }

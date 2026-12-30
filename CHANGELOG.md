@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] - 2026-12-30
+
+### Fixed
+
+- Continuous mode: a watch that was interrupted for too long runs a pass
+  whatever `passScore` is. 0.5.1 only did so when `passScore` was 1.
+- Continuous mode: with a `passScore` above 1, the change that follows a failed
+  pass runs another one at once, instead of counting from 0.
+- `eventscore`: one event dated far ahead, by a clock that was wrong, no longer
+  silences a rule that counts distinct values (since 0.5.1), nor does an older
+  event replace the date of a value that came again.
+- `eventscore`: all the tests of one condition look at the same value of a list.
+  Before, `min` and `max` could hold through two different ones.
+
+### Added
+
+- `eventscore`: `object.Names` gives the names that a path goes through.
+
 ## [0.5.1] - 2026-12-30
 
 ### Fixed
