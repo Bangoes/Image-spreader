@@ -6,7 +6,6 @@ package rule
 import (
 	"context"
 	"hash/maphash"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -153,13 +152,24 @@ func (e *Engine) counted(r *compiled, ev *event.Event) ([]string, bool) {
 		groups[by] = mine
 	}
 	within := time.Duration(r.Distinct.Within)
-	mine[r.item.Write(ev)] = at
-	newest := slices.MaxFunc(slices.Collect(maps.Values(mine)), time.Time.Compare)
+	item := r.item.Write(ev)
+	// An older event says nothing new of a value, unless the last one came from a clock that was ahead.
+	if last, isKnown := mine[item]; !isKnown || at.After(last) || last.Sub(at) > within+late {
+		mine[item] = at
+	}
+	when := func(value string) time.Time {
+		if value == item {
+			return at
+		}
+		return mine[value]
+	}
 	var near []string
 	for value, last := range mine {
-		if newest.Sub(last) > within+late {
+		// Only what is older than this event ends: a clock that is ahead, or a log read later than the others, must not end
+		// what the next events need.
+		if at.Sub(last) > within+late {
 			delete(mine, value)
-		} else if at.Sub(last).Abs() <= within {
+		} else if at.Sub(when(value)).Abs() <= within {
 			near = append(near, value)
 		}
 	}
@@ -167,9 +177,9 @@ func (e *Engine) counted(r *compiled, ev *event.Event) ([]string, bool) {
 		return nil, false
 	}
 	// Those near the event may lie on both sides of it: look for one period that holds enough of them.
-	slices.SortFunc(near, func(a, b string) int { return mine[a].Compare(mine[b]) })
+	slices.SortFunc(near, func(a, b string) int { return when(a).Compare(when(b)) })
 	for first, last := 0, 0; first < len(near); first++ {
-		for last < len(near) && mine[near[last]].Sub(mine[near[first]]) <= within {
+		for last < len(near) && when(near[last]).Sub(when(near[first])) <= within {
 			last++
 		}
 		if last-first >= r.Distinct.Count {

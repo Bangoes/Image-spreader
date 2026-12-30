@@ -6,6 +6,7 @@ package spreader
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -166,13 +167,19 @@ type countingKube struct {
 	*fakeKube
 	mu     sync.Mutex
 	passes int
+	// fail tells which passes fail.
+	fail map[int]bool
 }
 
 func (c *countingKube) List(path string) ([]json.RawMessage, error) {
 	if strings.HasPrefix(path, "/api/v1/nodes") {
 		c.mu.Lock()
 		c.passes++
+		fails := c.fail[c.passes]
 		c.mu.Unlock()
+		if fails {
+			return nil, errors.New("the API server is restarting")
+		}
 	}
 	return c.fakeKube.List(path)
 }
@@ -334,7 +341,43 @@ func TestExpiredWatch(t *testing.T) {
 		}
 	}
 	eq(t, strings.Join(out.types, " "), "kubernetes.pods.added kubernetes.pods.added relisted relisted")
-	eq(t, cfg(t).events.set.Wants("relisted"), true)
+	// Nobody knows what was missed: whatever the others count, it is worth a pass.
+	c := cfg(t, func(c *Config) { c.Events = json.RawMessage(`{"passScore":10}`) })
+	found := rule.NewEngine(c.events.set, nil, time.Now).Handle(event.New("nodes", "relisted", time.Now(), event.Fields{"resource": "nodes"}))
+	if len(found) != 1 || found[0].Score < c.events.PassScore {
+		t.Errorf("findings = %+v", found)
+	}
+}
+
+// A pass that fails covered none of the changes before it.
+func TestFailedPassKeepsTheScore(t *testing.T) {
+	s := &score{}
+	eq(t, s.add(2, 3), false)
+	s.reset()
+	eq(t, s.add(1, 3), false) // A change during the pass.
+	s.raise(3)
+	eq(t, s.add(1, 3), true)
+	eq(t, s.add(1, 3), false)
+
+	kube := &countingKube{fakeKube: newFake(), fail: map[int]bool{2: true}}
+	w := &fakeWatcher{}
+	c := cfg(t, noDisk, func(c *Config) {
+		c.Mode = "continuous"
+		c.Events = json.RawMessage(`{"passScore":3}`)
+	})
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tm := timings{debounce: time.Millisecond, minInterval: time.Millisecond, resync: 400 * time.Millisecond, watchBackoffMax: time.Second}
+	go func() { _ = runContinuous(ctx, c, kube, w, tm, ln) }()
+	waitFor(t, "startup pass", func() bool { return kube.count() == 1 })
+	waitFor(t, "resync pass, which fails", func() bool { return kube.count() == 2 })
+	time.Sleep(20 * time.Millisecond)
+	p := pod("app:1", "n0")
+	p.Metadata.UID = "a"
+	w.ch("/api/v1/pods") <- WatchEvent{"ADDED", rawJSON(p)}
+	time.Sleep(50 * time.Millisecond)
+	eq(t, kube.count(), 3)
 }
 
 // With requireSpegel, a Spegel pod becoming Ready is a relevant change.

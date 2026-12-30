@@ -105,3 +105,13 @@ func TestRelist(t *testing.T) {
 		t.Errorf("%d objects known", len(tr.known))
 	}
 }
+
+func TestNames(t *testing.T) {
+	got, err := Names(`spec.containers[name=app].env[]."a.b"`)
+	if want := []string{"spec", "containers[]", "env[]", "a.b"}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("names = %q, %v", got, err)
+	}
+	if _, err := Names("a..b"); err == nil {
+		t.Error("a wrong path is accepted")
+	}
+}

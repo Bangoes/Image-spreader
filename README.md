@@ -237,7 +237,10 @@ listeners (one per watched resource) -> one queue of events -> rules -> score >=
   An index finds the few rules that can match an event; an event that none can
   match does not enter the queue.
 - The scores of the changes add up until the next pass. `passScore` is what
-  they must reach together. Below it, only `resyncSeconds` runs a pass.
+  they must reach together. Below it, only `resyncSeconds` runs a pass. Two
+  cases do not wait for it: a watch that was interrupted for too long, since
+  nobody knows what it missed (rule `relisted`), and the first change after a
+  pass that failed.
 
 The defaults are in
 [`internal/spreader/events.json`](internal/spreader/events.json): every

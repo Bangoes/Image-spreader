@@ -68,6 +68,13 @@ func (s *score) reset() {
 	s.value = 0
 }
 
+// raise puts the score back to a value, unless it is already higher.
+func (s *score) raise(value float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.value = max(s.value, value)
+}
+
 // loopState is what the HTTP endpoints report.
 type loopState struct {
 	mu         sync.Mutex
@@ -287,6 +294,8 @@ func runContinuous(ctx context.Context, cfg *Config, c Client, w Watcher, t timi
 			// Keep the last good counts: a transient API error must not drop
 			// the dashboard to 0. last_run_success=0 reports the failure.
 			state.runs["failure"]++
+			// It covered nothing: the next change is worth a pass at once.
+			pending.raise(cfg.events.PassScore)
 		}
 		state.mu.Unlock()
 		if !resync.Stop() {

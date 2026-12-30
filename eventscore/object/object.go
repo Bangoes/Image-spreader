@@ -147,6 +147,21 @@ type step struct {
 	key, value string
 }
 
+// Names returns the names that a path goes through, in their order. One that holds a list ends with "[]".
+func Names(text string) ([]string, error) {
+	p, err := parsePath(text)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(p))
+	for i, s := range p {
+		if out[i] = s.name; s.isList {
+			out[i] += "[]"
+		}
+	}
+	return out, nil
+}
+
 func parsePath(text string) (path, error) {
 	if text == "" {
 		return nil, errors.New("the path is empty")

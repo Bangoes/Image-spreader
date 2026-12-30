@@ -45,7 +45,7 @@ type node struct {
 	kind  kind
 	kids  []node
 	field string
-	// One of these is set in a leaf. exact is also what the index uses.
+	// A leaf tests whether the field exists, or all that is set here on the same value. exact is also what the index uses.
 	exact  map[string]struct{}
 	text   func(string) bool
 	number func(float64) bool
@@ -107,18 +107,23 @@ func (n *node) holds(value any) bool {
 		return slices.ContainsFunc(v, n.holds)
 	}
 	if n.number != nil {
-		number, ok := event.Number(value)
-		return ok && n.number(number)
+		if number, ok := event.Number(value); !ok || !n.number(number) {
+			return false
+		}
+	}
+	if n.exact == nil && n.text == nil {
+		return true
 	}
 	text, ok := value.(string)
 	if !ok {
 		text = event.Text(value)
 	}
 	if n.exact != nil {
-		_, is := n.exact[text]
-		return is
+		if _, is := n.exact[text]; !is {
+			return false
+		}
 	}
-	return n.text(text)
+	return n.text == nil || n.text(text)
 }
 
 // compiler turns the conditions of a configuration into nodes.
@@ -196,11 +201,17 @@ func (c compiler) compile(in Condition) (node, error) {
 	return c.leaf(in)
 }
 
+// leaf compiles the tests on one field. Those on its value make one node: when the field holds a list, one of its values must
+// pass all of them.
 func (c compiler) leaf(in Condition) (node, error) {
-	out, wrong := node{kind: all}, []error(nil)
-	add := func(n node) {
-		n.field = in.Field
-		out.kids = append(out.kids, n)
+	value, wrong := node{field: in.Field}, []error(nil)
+	addText := func(test func(string) bool, cost int) {
+		if before := value.text; before != nil {
+			value.text = func(text string) bool { return before(text) && test(text) }
+		} else {
+			value.text = test
+		}
+		value.cost = max(value.cost, cost)
 	}
 	texts := func(list Values, cost int, build func([]string) (func(string) bool, error)) {
 		if list == nil {
@@ -210,22 +221,18 @@ func (c compiler) leaf(in Condition) (node, error) {
 		if err == nil {
 			var test func(string) bool
 			if test, err = build(values); err == nil {
-				add(node{text: test, cost: cost})
+				addText(test, cost)
 			}
 		}
 		wrong = append(wrong, err)
 	}
-	if in.Exists != nil {
-		add(node{exists: *in.Exists, cost: costExists})
-	}
 	if in.Is != nil {
 		values, err := c.values(in.Is)
 		wrong = append(wrong, err)
-		exact := make(map[string]struct{}, len(values))
-		for _, value := range values {
-			exact[value] = struct{}{}
+		value.exact, value.cost = make(map[string]struct{}, len(values)), costExact
+		for _, one := range values {
+			value.exact[one] = struct{}{}
 		}
-		add(node{exact: exact, cost: costExact})
 	}
 	oneOf := func(test func(text, value string) bool) func([]string) (func(string) bool, error) {
 		return func(values []string) (func(string) bool, error) {
@@ -241,19 +248,6 @@ func (c compiler) leaf(in Condition) (node, error) {
 	}
 	texts(in.Prefix, costText, oneOf(strings.HasPrefix))
 	texts(in.Contains, costText, oneOf(strings.Contains))
-	texts(in.Like, costPattern, func(values []string) (func(string) bool, error) {
-		if len(values) == 0 {
-			return func(string) bool { return false }, nil
-		}
-		for i, value := range values {
-			values[i] = strings.ReplaceAll(regexp.QuoteMeta(value), `\*`, ".*")
-		}
-		re, err := regexp.Compile("^(?s:" + strings.Join(values, "|") + ")$")
-		if err != nil {
-			return nil, err
-		}
-		return re.MatchString, nil
-	})
 	texts(in.CIDR, costNetwork, func(values []string) (func(string) bool, error) {
 		var networks []netip.Prefix
 		for _, value := range values {
@@ -268,29 +262,45 @@ func (c compiler) leaf(in Condition) (node, error) {
 			return err == nil && slices.ContainsFunc(networks, func(p netip.Prefix) bool { return p.Contains(ip.Unmap()) })
 		}, nil
 	})
+	texts(in.Like, costPattern, func(values []string) (func(string) bool, error) {
+		if len(values) == 0 {
+			return func(string) bool { return false }, nil
+		}
+		for i, value := range values {
+			values[i] = strings.ReplaceAll(regexp.QuoteMeta(value), `\*`, ".*")
+		}
+		re, err := regexp.Compile("^(?s:" + strings.Join(values, "|") + ")$")
+		if err != nil {
+			return nil, err
+		}
+		return re.MatchString, nil
+	})
 	if in.Regexp != "" {
 		re, err := regexp.Compile(in.Regexp)
 		wrong = append(wrong, err)
 		if err == nil {
-			add(node{text: re.MatchString, cost: costPattern})
+			addText(re.MatchString, costPattern)
 		}
 	}
-	if in.Min != nil {
-		add(node{number: func(v float64) bool { return v >= *in.Min }, cost: costNumber})
-	}
-	if in.Max != nil {
-		add(node{number: func(v float64) bool { return v <= *in.Max }, cost: costNumber})
+	if in.Min != nil || in.Max != nil {
+		value.number = func(v float64) bool { return (in.Min == nil || v >= *in.Min) && (in.Max == nil || v <= *in.Max) }
+		value.cost = max(value.cost, costNumber)
 	}
 	if err := errors.Join(wrong...); err != nil {
 		return node{}, fmt.Errorf("field %s: %w", in.Field, err)
 	}
-	switch len(out.kids) {
-	case 0:
-		return node{}, fmt.Errorf("field %s: no test", in.Field)
-	case 1:
-		return out.kids[0], nil
+	hasValue := value.exact != nil || value.text != nil || value.number != nil
+	if in.Exists == nil {
+		if !hasValue {
+			return node{}, fmt.Errorf("field %s: no test", in.Field)
+		}
+		return value, nil
 	}
-	return out.sorted(), nil
+	exists := node{field: in.Field, exists: *in.Exists, cost: costExists}
+	if !hasValue {
+		return exists, nil
+	}
+	return node{kind: all, kids: []node{exists, value}}.sorted(), nil
 }
 
 // Template is a text with fields in it, cut once and for all.

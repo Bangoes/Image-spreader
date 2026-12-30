@@ -95,7 +95,8 @@ type Sample struct {
 	Every Duration `json:"every"`
 }
 
-// Condition is one test on a field, or a set of conditions. A field that holds a list passes when any of its values does.
+// Condition is made of the tests on one field, or of other conditions. A field that holds a list passes when one of its values
+// passes all the tests; write several conditions to look for several values.
 // A field that is absent passes no test: wrap one in Not to accept its absence.
 type Condition struct {
 	All []Condition `json:"all,omitempty"`
