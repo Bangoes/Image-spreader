@@ -147,7 +147,8 @@ type step struct {
 	key, value string
 }
 
-// Names returns the names that a path goes through, in their order. One that holds a list ends with "[]".
+// Names returns the names that a path goes through, in their order. One that holds a list ends with "[]", or with the key that
+// picks the items: "containers[name]".
 func Names(text string) ([]string, error) {
 	p, err := parsePath(text)
 	if err != nil {
@@ -156,7 +157,7 @@ func Names(text string) ([]string, error) {
 	out := make([]string, len(p))
 	for i, s := range p {
 		if out[i] = s.name; s.isList {
-			out[i] += "[]"
+			out[i] += "[" + s.key + "]"
 		}
 	}
 	return out, nil
