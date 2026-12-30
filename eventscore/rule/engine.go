@@ -6,6 +6,7 @@ package rule
 import (
 	"context"
 	"hash/maphash"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -20,6 +21,10 @@ const (
 	defaultAtMost   = 4096
 	// late is how old an event may be when others that came after it were read first: several logs are read at once.
 	late = 10 * time.Minute
+	// datesKept is how many dates of a value are kept: the last one read may not be the one that counts.
+	datesKept = 8
+	// crowd is how many values a group may hold before those that are dated too far ahead are dropped.
+	crowd = 256
 )
 
 // Finding is what a rule says of an event.
@@ -48,16 +53,17 @@ type Engine struct {
 	memory Memory
 	now    func() time.Time
 
-	mu     sync.Mutex
-	seed   maphash.Seed
-	seen   map[uint64]struct{}
-	counts map[*compiled]map[string]map[string]time.Time
+	mu   sync.Mutex
+	seed maphash.Seed
+	seen map[uint64]struct{}
+	// counts gives, for each rule and each group, the last dates of each value.
+	counts map[*compiled]map[string]map[string][]time.Time
 	match  []*compiled
 }
 
 // NewEngine returns an engine that has seen nothing.
 func NewEngine(s *Set, memory Memory, now func() time.Time) *Engine {
-	return &Engine{Set: s, memory: memory, now: now, seed: maphash.MakeSeed(), seen: map[uint64]struct{}{}, counts: map[*compiled]map[string]map[string]time.Time{}}
+	return &Engine{Set: s, memory: memory, now: now, seed: maphash.MakeSeed(), seen: map[uint64]struct{}{}, counts: map[*compiled]map[string]map[string][]time.Time{}}
 }
 
 // Handle applies the rules to one event.
@@ -139,7 +145,7 @@ func (e *Engine) counted(r *compiled, ev *event.Event) ([]string, bool) {
 	}
 	groups := e.counts[r]
 	if groups == nil {
-		groups = map[string]map[string]time.Time{}
+		groups = map[string]map[string][]time.Time{}
 		e.counts[r] = groups
 	}
 	by := r.by.Write(ev)
@@ -148,47 +154,51 @@ func (e *Engine) counted(r *compiled, ev *event.Event) ([]string, bool) {
 		if len(groups) >= limit {
 			clear(groups)
 		}
-		mine = map[string]time.Time{}
+		mine = map[string][]time.Time{}
 		groups[by] = mine
 	}
 	within := time.Duration(r.Distinct.Within)
 	item := r.item.Write(ev)
-	// An older event says nothing new of a value, unless the last one came from a clock that was ahead.
-	if last, isKnown := mine[item]; !isKnown || at.After(last) || last.Sub(at) > within+late {
-		mine[item] = at
-	}
-	when := func(value string) time.Time {
-		if value == item {
-			return at
-		}
-		return mine[value]
-	}
-	var near []string
-	for value, last := range mine {
-		// Only what is older than this event ends: a clock that is ahead, or a log read later than the others, must not end
-		// what the next events need.
-		if at.Sub(last) > within+late {
+	dates := append(mine[item], at)
+	mine[item] = dates[max(0, len(dates)-datesKept):]
+	// What is older than this event ends. What is dated after it does not: a clock may have been ahead, or this log may be
+	// read later than the others. Only when there are too many of them does it end too.
+	isCrowded := len(mine) > crowd
+	var near []sighting
+	for value, dates := range mine {
+		first, last := slices.MinFunc(dates, time.Time.Compare), slices.MaxFunc(dates, time.Time.Compare)
+		if at.Sub(last) > within+late || isCrowded && first.Sub(at) > within+late {
 			delete(mine, value)
-		} else if at.Sub(when(value)).Abs() <= within {
-			near = append(near, value)
+			continue
+		}
+		for _, date := range dates {
+			if at.Sub(date).Abs() <= within {
+				near = append(near, sighting{value, date})
+			}
 		}
 	}
-	if len(near) < r.Distinct.Count {
-		return nil, false
-	}
-	// Those near the event may lie on both sides of it: look for one period that holds enough of them.
-	slices.SortFunc(near, func(a, b string) int { return when(a).Compare(when(b)) })
+	// Those near the event may lie on both sides of it: look for one period that holds enough different values.
+	slices.SortFunc(near, func(a, b sighting) int { return a.at.Compare(b.at) })
+	inside := map[string]int{}
 	for first, last := 0, 0; first < len(near); first++ {
-		for last < len(near) && when(near[last]).Sub(when(near[first])) <= within {
-			last++
+		for ; last < len(near) && near[last].at.Sub(near[first].at) <= within; last++ {
+			inside[near[last].value]++
 		}
-		if last-first >= r.Distinct.Count {
-			out := slices.Sorted(slices.Values(near[first:last]))
+		if len(inside) >= r.Distinct.Count {
 			delete(groups, by)
-			return out, true
+			return slices.Sorted(maps.Keys(inside)), true
+		}
+		if inside[near[first].value]--; inside[near[first].value] == 0 {
+			delete(inside, near[first].value)
 		}
 	}
 	return nil, false
+}
+
+// sighting is a value and one of the times when it was seen.
+type sighting struct {
+	value string
+	at    time.Time
 }
 
 // Sampler decides, far from the engine, which events are worth sending to it. It applies the same rules without what it does

@@ -380,9 +380,10 @@ func TestDistinctValueAgain(t *testing.T) {
 		what string
 		at   time.Duration
 	}{
-		"read late":        {{"a", 2 * time.Minute}, {"a", 0}, {"b", 121 * time.Second}, {"c", 122 * time.Second}},
-		"a clock ahead":    {{"a", time.Hour}, {"a", 0}, {"b", time.Second}, {"c", 2 * time.Second}},
-		"old, with others": {{"a", 5 * time.Minute}, {"b", 0}, {"c", time.Second}, {"a", 2 * time.Second}},
+		"read late":         {{"a", 2 * time.Minute}, {"a", 0}, {"b", 121 * time.Second}, {"c", 122 * time.Second}},
+		"a clock ahead":     {{"a", time.Hour}, {"a", 0}, {"b", time.Second}, {"c", 2 * time.Second}},
+		"with a later date": {{"a", 2 * time.Minute}, {"a", 0}, {"b", time.Second}, {"c", 2 * time.Second}},
+		"old, with others":  {{"a", 5 * time.Minute}, {"b", 0}, {"c", time.Second}, {"a", 2 * time.Second}},
 	} {
 		e, got := engine(t, text, nil), 0
 		for _, one := range c {
@@ -392,6 +393,75 @@ func TestDistinctValueAgain(t *testing.T) {
 		}
 		if got != 1 {
 			t.Errorf("%s: %d findings, want 1", name, got)
+		}
+	}
+}
+
+// What the engine finds in two logs that are read in any order, against all that was read. The events of a sequence last less
+// than six minutes, and the logs are less than seven apart: no more than what the engine waits for.
+func TestDistinctAgainstEverySighting(t *testing.T) {
+	const count, within = 3, time.Minute
+	s := set(t, `{"rules":[{"id":"r","events":["*"],"score":1,"distinct":{"field":"{what}","count":3,"within":"1m"}}]}`)
+	r := rand.New(rand.NewPCG(1, 2))
+	for name, shift := range map[string]func() time.Duration{
+		"in order":      func() time.Duration { return 0 },
+		"a late log":    func() time.Duration { return -time.Duration(r.IntN(400)) * time.Second },
+		"a clock ahead": func() time.Duration { return time.Duration(r.IntN(400)) * time.Second },
+	} {
+		found, missed := 0, 0
+		for range 3000 {
+			e, all := NewEngine(s, nil, time.Now), []sighting(nil)
+			other := shift()
+			for i := range 12 {
+				at := noon.Add(time.Duration(i*(5+r.IntN(25))) * time.Second)
+				if r.IntN(2) == 0 {
+					at = at.Add(other)
+				}
+				ev := on("x", event.Fields{"what": fmt.Sprint(r.IntN(5))})
+				ev.Time = at
+				all = append(all, sighting{ev.Text("what"), at})
+				want := false
+				for _, first := range all {
+					values := map[string]bool{}
+					for _, one := range all {
+						if d := one.at.Sub(first.at); d >= 0 && d <= within {
+							values[one.value] = true
+						}
+					}
+					want = want || len(values) >= count
+				}
+				got := len(e.Handle(ev)) > 0
+				if got && !want {
+					t.Fatalf("%s: a finding that nothing explains: %v", name, all)
+				}
+				if got || want {
+					found++
+					if !got {
+						missed++
+					}
+					break // The engine starts again after a finding.
+				}
+			}
+		}
+		if found < 1000 || missed > 0 {
+			t.Errorf("%s: %d missed of %d", name, missed, found)
+		}
+	}
+}
+
+// A source may give the newest first: what it gives must not be kept for ever.
+func TestDistinctBackwards(t *testing.T) {
+	e := engine(t, `{"rules":[{"id":"r","events":["*"],"score":1,"distinct":{"field":"{what}","count":3,"within":"1m"}}]}`, nil)
+	for i := range 5000 {
+		ev := on("x", event.Fields{"what": fmt.Sprint(i)})
+		ev.Time = noon.Add(-time.Duration(i) * 61 * time.Second)
+		e.Handle(ev)
+	}
+	for _, groups := range e.counts {
+		for _, values := range groups {
+			if len(values) > crowd+1 {
+				t.Errorf("%d values are kept", len(values))
+			}
 		}
 	}
 }

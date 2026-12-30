@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.3] - 2026-12-30
+
+### Fixed
+
+- `eventscore`: a value that was already seen with a later date, in another log
+  or by a clock that was ahead, counts again among the distinct values of an
+  earlier period (since 0.5.2). The engine is now compared with a simple
+  reference on random sequences.
+- `eventscore`: a source that gives its newest events first no longer makes the
+  engine keep every value (since 0.5.2).
+
+### Changed
+
+- `eventscore`: `object.Names` also gives the key that picks the items of a
+  list, as in `containers[name]`.
+
 ## [0.5.2] - 2026-12-30
 
 ### Fixed
