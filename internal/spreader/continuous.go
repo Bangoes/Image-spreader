@@ -45,6 +45,29 @@ func timingsFrom(c ContinuousConfig) timings {
 	}
 }
 
+// score adds up what changed since the last pass.
+type score struct {
+	mu    sync.Mutex
+	value float64
+}
+
+// add tells whether the changes are now worth a pass, and then starts again.
+func (s *score) add(points, enough float64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.value += points; s.value < enough {
+		return false
+	}
+	s.value = 0
+	return true
+}
+
+func (s *score) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.value = 0
+}
+
 // loopState is what the HTTP endpoints report.
 type loopState struct {
 	mu         sync.Mutex
@@ -158,6 +181,7 @@ func runContinuous(ctx context.Context, cfg *Config, c Client, w Watcher, t timi
 	}()
 
 	trigger := make(chan string, 1)
+	pending := &score{}
 	count := func(reason string) {
 		state.mu.Lock()
 		state.triggers[reason]++
@@ -189,14 +213,12 @@ func runContinuous(ctx context.Context, cfg *Config, c Client, w Watcher, t timi
 		}, listeners...)
 	})
 	wg.Go(func() {
-		pending := 0.0
 		queue.Run(watchCtx, events, rule.NewEngine(cfg.events.set, nil, time.Now).Report(func(f rule.Finding) {
 			reason := f.Labels["reason"]
 			count(reason)
-			if pending += f.Score; pending < cfg.events.PassScore {
+			if !pending.add(f.Score, cfg.events.PassScore) {
 				return
 			}
-			pending = 0
 			select {
 			case trigger <- reason:
 			default: // a pass is already pending
@@ -253,6 +275,7 @@ func runContinuous(ctx context.Context, cfg *Config, c Client, w Watcher, t timi
 		}
 
 		Logf("pass triggered by %s", reason)
+		pending.reset() // this pass covers all that came before
 		lastStart = time.Now()
 		s, err := RunOnce(cfg, c)
 		state.mu.Lock()

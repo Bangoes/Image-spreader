@@ -7,6 +7,7 @@ package event
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -117,9 +118,12 @@ func Text(value any) string {
 	return fmt.Sprint(value)
 }
 
-// Number returns a value as a number.
+// Number returns a value as a number. A text that writes one counts: the fields of an object are read as texts.
 func Number(value any) (float64, bool) {
 	switch v := value.(type) {
+	case string:
+		number, err := strconv.ParseFloat(v, 64)
+		return number, err == nil && !math.IsNaN(number) && !math.IsInf(number, 0)
 	case float64:
 		return v, true
 	case int:
