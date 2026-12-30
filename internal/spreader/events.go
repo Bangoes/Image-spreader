@@ -79,6 +79,9 @@ func compileEvents(cfg *Config) (*eventSet, error) {
 		if _, err := object.NewTracker(s.Spec); err != nil {
 			return nil, fmt.Errorf("events: %w", err)
 		}
+		if !strings.HasPrefix(s.Path, "/api") && !s.Disabled {
+			return nil, fmt.Errorf("events: source %s: the path of a resource begins with /api or /apis, not %q", s.ID, s.Path)
+		}
 	}
 	for i := range out.Rules {
 		if r := &out.Rules[i]; r.ID == spegelRule {
@@ -147,23 +150,23 @@ func listenersFor(cfg *Config, w Watcher, kruiseVersion string) ([]listener.List
 
 func (l *watchListener) Name() string { return l.source.ID }
 
-// Listen keeps one watch open until it fails or ctx is done. It resumes where
-// it stopped.
+// Listen follows one watch until it ends. It is then called again, after a
+// short wait, and resumes where it stopped.
 func (l *watchListener) Listen(ctx context.Context, out listener.Sink) error {
-	for ctx.Err() == nil {
-		var failed error
-		rv, err := l.watcher.Watch(ctx, l.path, l.rv, func(ev WatchEvent) {
-			if e := l.event(ev); e != nil {
-				failed = errors.Join(failed, out.Emit(ctx, e))
-			}
-		})
-		l.rv = rv
-		// ErrWatchExpired reset rv to "": relist through synthetic ADDED events.
-		if err = errors.Join(err, failed); err != nil && !errors.Is(err, ErrWatchExpired) {
-			return err
+	var failed error
+	rv, err := l.watcher.Watch(ctx, l.path, l.rv, func(ev WatchEvent) {
+		if e := l.event(ev); e != nil {
+			failed = errors.Join(failed, out.Emit(ctx, e))
 		}
+	})
+	l.rv = rv
+	if errors.Is(err, ErrWatchExpired) {
+		// rv is "" again: every object comes back as ADDED. What was deleted
+		// meanwhile does not, and nobody will say so.
+		l.tracker.Relist()
+		err = out.Emit(ctx, event.New(l.source.Type, "relisted", time.Now(), event.Fields{"resource": l.source.ID}))
 	}
-	return nil
+	return errors.Join(err, failed)
 }
 
 // event returns what a watch event changes, or nil.

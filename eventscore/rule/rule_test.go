@@ -46,7 +46,7 @@ func names(list []Finding) string {
 }
 
 func TestConditions(t *testing.T) {
-	data := event.Fields{"verb": "get", "code": 403, "write": false, "tags": []string{"a", "b"}, "ip": "10.1.2.3", "name": "ci-prod", "empty": ""}
+	data := event.Fields{"verb": "get", "code": 403, "write": false, "tags": []string{"a", "b"}, "ip": "10.1.2.3", "name": "ci-prod", "empty": "", "replicas": "50", "nan": "NaN"}
 	for condition, want := range map[string]bool{
 		`{"field":"verb","is":"get"}`:                                             true,
 		`{"field":"verb","is":["list","watch"]}`:                                  false,
@@ -54,6 +54,9 @@ func TestConditions(t *testing.T) {
 		`{"field":"code","is":403}`:                                               true,
 		`{"field":"code","min":400}`:                                              true,
 		`{"field":"code","min":400,"max":402}`:                                    false,
+		`{"field":"replicas","min":10,"max":50}`:                                  true,
+		`{"field":"nan","max":50}`:                                                false,
+		`{"field":"name","min":0}`:                                                false,
 		`{"field":"write","is":false}`:                                            true,
 		`{"field":"tags","is":"b"}`:                                               true,
 		`{"field":"tags","is":"c"}`:                                               false,
@@ -81,11 +84,12 @@ func TestConditions(t *testing.T) {
 
 func TestWrongRules(t *testing.T) {
 	for rules, want := range map[string]string{
-		`{"id":"a","events":["x"],"severity":"low","wen":[]}`:                                   "unknown field",
-		`{"id":"a","events":["x"],"severity":"high"}`:                                           "no score",
-		`{"id":"a","events":["x"]}`:                                                             "neither a severity nor a score",
-		`{"id":"a","severity":"low"}`:                                                           "no type",
-		`{"events":["x"],"severity":"low"}`:                                                     "id is missing",
+		`{"id":"a","events":["x"],"severity":"low","wen":[]}`: "unknown field",
+		`{"id":"a","events":["x"],"severity":"high"}`:         "no score",
+		`{"id":"a","events":["x"]}`:                           "neither a severity nor a score",
+		`{"id":"a","severity":"low"}`:                         "no type",
+		`{"id":"a","disabled":true}`:                          "no such rule",
+		`{"events":["x"],"severity":"low"}`:                   "id is missing",
 		`{"id":"a","events":["x"],"severity":"low"},{"id":"a","events":["x"],"severity":"low"}`: "used twice",
 		`{"id":"a","events":["x"],"severity":"low","when":[{"field":"a","is":"$b"}]}`:           `no list "b"`,
 		`{"id":"a","events":["x"],"severity":"low","when":[{"field":"a"}]}`:                     "no test",
@@ -264,6 +268,9 @@ func TestIndexFindsTheSame(t *testing.T) {
 				case 0:
 				case 1:
 					e.Data[name] = []string{value(), value()}
+					if r.IntN(2) == 0 { // What JSON makes of a list.
+						e.Data[name] = []any{value(), value()}
+					}
 				case 2:
 					unknown[name] = true
 				default:
@@ -322,5 +329,53 @@ func BenchmarkAccepts(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Several logs are read at once, so an older event may come after a newer one.
+func TestDistinctInDisorder(t *testing.T) {
+	const text = `{"rules":[{"id":"r","events":["*"],"score":1,"distinct":{"by":"{who}","field":"{what}","count":3,"within":"1m"}}]}`
+	for name, c := range map[string]struct {
+		at   []time.Duration
+		want int
+	}{
+		"in order":                     {[]time.Duration{0, 10 * time.Second, 20 * time.Second}, 1},
+		"too slow":                     {[]time.Duration{0, 50 * time.Second, 100 * time.Second}, 0},
+		"far apart, the newest first":  {[]time.Duration{4 * time.Minute, 4 * time.Minute, 0}, 0},
+		"a newer one in the middle":    {[]time.Duration{0, 5 * time.Second, 4 * time.Minute, 10 * time.Second}, 1},
+		"on both sides, not in 1m":     {[]time.Duration{0, 100 * time.Second, 50 * time.Second}, 0},
+		"backwards, but close":         {[]time.Duration{20 * time.Second, 10 * time.Second, 0}, 1},
+		"older than any log in flight": {[]time.Duration{0, time.Second, time.Hour, 2 * time.Second}, 0},
+	} {
+		e, got := engine(t, text, nil), 0
+		for i, at := range c.at {
+			ev := on("x", event.Fields{"who": "a", "what": fmt.Sprint(i)})
+			ev.Time = noon.Add(at)
+			got += len(e.Handle(ev))
+		}
+		if got != c.want {
+			t.Errorf("%s: %d findings, want %d", name, got, c.want)
+		}
+	}
+}
+
+func TestSamplerNotesOnlyWhatIsSaid(t *testing.T) {
+	s := NewSampler(set(t, `{"rules":[
+		{"id":"loud","events":["*"],"when":[{"field":"secret","is":true}],"score":1},
+		{"id":"new","events":["*"],"alone":true,"score":1,"new":{"habit":"{from}"},"sample":{"by":"{from}","every":"6h"}}]}`), nil, 100)
+	keep := func(secret bool, after time.Duration) bool {
+		e := on("x", event.Fields{"secret": secret, "from": "net"})
+		e.Time = noon.Add(after)
+		return s.Keep(e)
+	}
+	// The rule that is alone learned nothing from the first event: the second one must still be sent.
+	for i, c := range []struct {
+		secret bool
+		after  time.Duration
+		want   bool
+	}{{true, 0, true}, {false, time.Second, true}, {false, 2 * time.Second, false}, {false, -7 * time.Hour, true}, {false, -7*time.Hour + time.Second, false}} {
+		if got := keep(c.secret, c.after); got != c.want {
+			t.Errorf("event %d: sent %v, want %v", i, got, c.want)
+		}
 	}
 }

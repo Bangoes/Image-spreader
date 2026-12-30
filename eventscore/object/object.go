@@ -49,7 +49,15 @@ type Tracker struct {
 	seed    maphash.Seed
 
 	mu    sync.Mutex
-	known map[string]map[string]uint64
+	known map[string]*state
+	// listing counts the times that every object was given again.
+	listing int
+}
+
+// state is what is remembered of an object: a sum of each field, and the listing in which it was last seen.
+type state struct {
+	sums    map[string]uint64
+	listing int
 }
 
 // NewTracker checks a description.
@@ -57,7 +65,7 @@ func NewTracker(s Spec) (*Tracker, error) {
 	if s.ID == "" || s.Type == "" || len(s.Fields) == 0 {
 		return nil, fmt.Errorf("source %q needs an id, a type and fields", s.ID)
 	}
-	out := &Tracker{spec: s, fields: map[string]path{}, context: map[string]path{}, seed: maphash.MakeSeed(), known: map[string]map[string]uint64{}}
+	out := &Tracker{spec: s, fields: map[string]path{}, context: map[string]path{}, seed: maphash.MakeSeed(), known: map[string]*state{}}
 	for from, into := range map[*map[string]string]map[string]path{&s.Fields: out.fields, &s.Context: out.context} {
 		for name, text := range *from {
 			p, err := parsePath(text)
@@ -86,25 +94,37 @@ func (t *Tracker) Event(what, uid string, object map[string]any, at time.Time) *
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	before, isKnown := t.known[uid]
+	if isKnown {
+		before.listing = t.listing
+	}
 	switch {
 	case what == Deleted:
 		delete(t.known, uid)
 	case !isKnown:
-		t.known[uid], what = sums, Added
+		t.known[uid], what = &state{sums, t.listing}, Added
 	default:
 		var changed []string
 		for _, name := range slices.Sorted(maps.Keys(sums)) {
-			if before[name] != sums[name] {
+			if before.sums[name] != sums[name] {
 				changed = append(changed, name)
 			}
 		}
 		if changed == nil {
 			return nil
 		}
-		t.known[uid], what = sums, Changed
+		before.sums, what = sums, Changed
 		data[ChangedField] = changed
 	}
 	return event.New(t.spec.Type, t.spec.Type+"."+what, at, data)
+}
+
+// Relist says that every object is about to be given again, because the source lost its place. Those that were not given
+// since the last time are forgotten: they were deleted meanwhile, and nobody said so.
+func (t *Tracker) Relist() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	maps.DeleteFunc(t.known, func(_ string, s *state) bool { return s.listing < t.listing })
+	t.listing++
 }
 
 func put(data event.Fields, name string, values []string) {
@@ -176,21 +196,29 @@ func parsePath(text string) (path, error) {
 	return out, nil
 }
 
-// read returns the values at the end of a path, sorted: the order in a list of labels or images means nothing.
+// read returns the values at the end of a path, sorted: the order in a list of labels or images means nothing. An object,
+// such as labels, gives one value for each key. In a list, each object gives a single value, which keeps together what
+// belongs together.
 func (p path) read(object map[string]any) []string {
 	var out []string
-	var walk func(value any, left path)
-	walk = func(value any, left path) {
+	var walk func(value any, left path, inList bool)
+	walk = func(value any, left path, inList bool) {
 		if len(left) == 0 {
 			switch v := value.(type) {
 			case nil:
 			case map[string]any:
+				pairs := make([]string, 0, len(v))
 				for key, one := range v {
-					out = append(out, key+"="+event.Text(one))
+					pairs = append(pairs, key+"="+event.Text(one))
 				}
+				if inList {
+					slices.Sort(pairs)
+					pairs = []string{strings.Join(pairs, " ")}
+				}
+				out = append(out, pairs...)
 			case []any:
 				for _, one := range v {
-					walk(one, nil)
+					walk(one, nil, true)
 				}
 			default:
 				out = append(out, event.Text(value))
@@ -203,7 +231,7 @@ func (p path) read(object map[string]any) []string {
 			return
 		}
 		if !left[0].isList {
-			walk(next, left[1:])
+			walk(next, left[1:], inList)
 			return
 		}
 		list, _ := next.([]any)
@@ -213,10 +241,10 @@ func (p path) read(object map[string]any) []string {
 					continue
 				}
 			}
-			walk(one, left[1:])
+			walk(one, left[1:], true)
 		}
 	}
-	walk(object, p)
+	walk(object, p, false)
 	slices.Sort(out)
 	return slices.Compact(out)
 }

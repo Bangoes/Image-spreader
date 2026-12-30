@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-30
+
+### Fixed
+
+- Continuous mode: what was deleted while a watch was interrupted for too long
+  went unnoticed until the next periodic pass. A pass now runs (rule
+  `relisted`).
+- Continuous mode: with a `passScore` above 1, a pass now clears the score of
+  the changes that it already covers.
+- `spreader.continuous.events`: a source whose path is not one of the Kubernetes
+  API, and a rule turned off that does not exist, stop the spreader at startup.
+- `eventscore`: `min` and `max` compare the numbers read from an object; a list
+  of objects keeps its values together; the index finds a list read from JSON;
+  distinct values are counted right when events come late; a clock that steps
+  back no longer silences the sampler; the engine keeps a fixed size for each
+  identity that it remembers.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

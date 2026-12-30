@@ -231,7 +231,8 @@ listeners (one per watched resource) -> one queue of events -> rules -> score >=
 ```
 
 - A **source** is a path of the Kubernetes API and the fields to read in its
-  objects. Its listener emits an event only when one of these fields changes.
+  objects. Its listener emits an event only when one of these fields changes. A
+  path that ends on a list of objects gives one value for each of them.
 - A **rule** says which events count, with which conditions and which score.
   An index finds the few rules that can match an event; an event that none can
   match does not enter the queue.
@@ -266,8 +267,9 @@ spreader:
 ```
 
 A pass itself is unchanged: rules only decide *when* it runs, never which image
-goes where. An error in this configuration stops the spreader at startup, with
-the name of the rule or the source.
+goes where. An error in this configuration, such as an unknown field, a source
+without a path or a rule turned off that does not exist, stops the spreader at
+startup.
 
 The queue, the listeners and the rules are a Go module without dependencies,
 [`eventscore`](eventscore/), that other programs can use.

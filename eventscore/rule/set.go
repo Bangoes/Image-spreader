@@ -91,6 +91,9 @@ func Compile(c Config) (*Set, error) {
 		}
 		seen[r.ID] = true
 		if r.Disabled {
+			if len(r.Events) == 0 { // Laid over nothing: its ID is misspelled, and the right one still speaks.
+				wrong = append(wrong, fmt.Errorf("rule %s: it is turned off, but there is no such rule", r.ID))
+			}
 			continue
 		}
 		one, isOff, err := compileRule(c, r)
@@ -336,6 +339,12 @@ func (s *Set) each(e *event.Event, unknown map[string]bool, found func(*compiled
 		case []string:
 			for _, one := range v {
 				if ok = ok && test(field.values[one]); !ok {
+					break
+				}
+			}
+		case []any: // A list that came through JSON.
+			for _, one := range v {
+				if ok = ok && test(field.values[event.Text(one)]); !ok {
 					break
 				}
 			}

@@ -40,6 +40,7 @@
     {"id": "spegel-readiness", "events": ["kubernetes.pods.changed"], "when": [{"field": "changed", "is": "ready"}], "score": 1},
     {"id": "node-changed", "events": ["kubernetes.nodes.*"], "score": 1},
     {"id": "pull-finished", "events": ["kruise.imagepulljobs.changed", "kruise.imagepulljobs.deleted"], "score": 1},
-    {"id": "unreadable", "events": ["unreadable"], "score": 1}
+    {"id": "unreadable", "events": ["unreadable"], "score": 1},
+    {"id": "relisted", "events": ["relisted"], "score": 1}
   ]
 }

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Bangoes/Image-spreader/eventscore/event"
 	"github.com/Bangoes/Image-spreader/eventscore/rule"
 )
 
@@ -113,7 +114,8 @@ func TestEventsAreConfiguration(t *testing.T) {
 	p.Spec.Containers[0].Image = "app:2"
 	eq(t, tr.relevant("pods", WatchEvent{"MODIFIED", rawJSON(p)}), false)
 	eq(t, tr.relevant("mirrors", WatchEvent{"ADDED", json.RawMessage(`{"metadata":{"uid":"m"},"spec":{"url":"a"}}`)}), true)
-	for _, wrong := range []string{`{"rule":[]}`, `{"passScore":0}`, `{"queue":{"size":0}}`, `{"rules":[{"id":"x","events":["y"],"score":1,"when":[{"field":"a","iz":1}]}]}`, `{"sources":[{"id":"x"}]}`} {
+	for _, wrong := range []string{`{"rule":[]}`, `{"passScore":0}`, `{"queue":{"size":0}}`, `{"rules":[{"id":"x","events":["y"],"score":1,"when":[{"field":"a","iz":1}]}]}`, `{"sources":[{"id":"x"}]}`,
+		`{"sources":[{"id":"x","type":"x","fields":{"a":"b"}}]}`, `{"sources":[{"id":"x","type":"x","path":"/","fields":{"a":"b"}}]}`, `{"rules":[{"id":"nodes-changed","disabled":true}]}`} {
 		bad := Defaults()
 		bad.Events = json.RawMessage(wrong)
 		if err := bad.Validate(); err == nil {
@@ -265,6 +267,74 @@ func TestContinuousResync(t *testing.T) {
 		resync: 30 * time.Millisecond, watchBackoffMax: time.Second}
 	go func() { _ = runContinuous(ctx, c, kube, &fakeWatcher{}, tm, ln) }()
 	waitFor(t, "periodic passes without any event", func() bool { return kube.count() >= 3 })
+}
+
+// Below passScore the changes add up, until a pass whatever its reason.
+func TestPassScore(t *testing.T) {
+	kube := &countingKube{fakeKube: newFake()}
+	w := &fakeWatcher{}
+	c := cfg(t, noDisk, func(c *Config) {
+		c.Mode = "continuous"
+		c.Events = json.RawMessage(`{"passScore":3}`)
+	})
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tm := timings{debounce: time.Millisecond, minInterval: time.Millisecond, resync: 400 * time.Millisecond, watchBackoffMax: time.Second}
+	go func() { _ = runContinuous(ctx, c, kube, w, tm, ln) }()
+	waitFor(t, "startup pass", func() bool { return kube.count() == 1 })
+	come := func(names ...string) {
+		for _, name := range names {
+			p := pod("app:1", "n0")
+			p.Metadata.UID = name
+			w.ch("/api/v1/pods") <- WatchEvent{"ADDED", rawJSON(p)}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	come("a", "b")
+	eq(t, kube.count(), 1)
+	waitFor(t, "resync pass", func() bool { return kube.count() == 2 })
+	come("c", "d") // The resync covered the first two.
+	eq(t, kube.count(), 2)
+	come("e")
+	eq(t, kube.count(), 3)
+}
+
+// expiring is a Watcher that loses its place after each watch.
+type expiring struct{ given [][]string }
+
+func (x *expiring) Watch(_ context.Context, _, rv string, fn func(WatchEvent)) (string, error) {
+	for _, uid := range x.given[0] {
+		p := pod("app:1", "n0")
+		p.Metadata.UID = uid
+		fn(WatchEvent{"ADDED", rawJSON(p)})
+	}
+	x.given = x.given[1:]
+	return "", ErrWatchExpired
+}
+
+type sink struct{ types []string }
+
+func (s *sink) Wants(string) bool { return true }
+func (s *sink) Emit(_ context.Context, e *event.Event) error {
+	s.types = append(s.types, e.Type)
+	return nil
+}
+
+// What is deleted while the watch is lost gives a pass too.
+func TestExpiredWatch(t *testing.T) {
+	list, err := listenersFor(cfg(t), &expiring{[][]string{{"a", "b"}, {"a"}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &sink{}
+	for range 2 {
+		if err := list[0].Listen(context.Background(), out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eq(t, strings.Join(out.types, " "), "kubernetes.pods.added kubernetes.pods.added relisted relisted")
+	eq(t, cfg(t).events.set.Wants("relisted"), true)
 }
 
 // With requireSpegel, a Spegel pod becoming Ready is a relevant change.

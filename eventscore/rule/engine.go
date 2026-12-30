@@ -19,6 +19,8 @@ const (
 	// These bounds hold when the configuration gives none.
 	defaultRemember = 4096
 	defaultAtMost   = 4096
+	// late is how old an event may be when others that came after it were read first: several logs are read at once.
+	late = 10 * time.Minute
 )
 
 // Finding is what a rule says of an event.
@@ -48,14 +50,15 @@ type Engine struct {
 	now    func() time.Time
 
 	mu     sync.Mutex
-	seen   map[string]bool
+	seed   maphash.Seed
+	seen   map[uint64]struct{}
 	counts map[*compiled]map[string]map[string]time.Time
 	match  []*compiled
 }
 
 // NewEngine returns an engine that has seen nothing.
 func NewEngine(s *Set, memory Memory, now func() time.Time) *Engine {
-	return &Engine{Set: s, memory: memory, now: now, seen: map[string]bool{}, counts: map[*compiled]map[string]map[string]time.Time{}}
+	return &Engine{Set: s, memory: memory, now: now, seed: maphash.MakeSeed(), seen: map[uint64]struct{}{}, counts: map[*compiled]map[string]map[string]time.Time{}}
 }
 
 // Handle applies the rules to one event.
@@ -102,14 +105,15 @@ func (e *Engine) isKnown(ev *event.Event) bool {
 	if ev.ID == "" {
 		return false
 	}
-	key := ev.Source + "\n" + ev.ID
-	if e.seen[key] {
+	// Only a sum is kept: whoever makes the event may choose how long its identity is.
+	key := maphash.String(e.seed, ev.Source+"\n"+ev.ID)
+	if _, isKnown := e.seen[key]; isKnown {
 		return true
 	}
 	if len(e.seen) >= e.remember {
 		clear(e.seen)
 	}
-	e.seen[key] = true
+	e.seen[key] = struct{}{}
 	return false
 }
 
@@ -120,7 +124,8 @@ func (e *Engine) isNew(r *compiled, ev *event.Event) bool {
 	return e.memory != nil && e.memory.See(r.New.Teacher, r.actor.Write(ev), r.habit.Write(ev))
 }
 
-// counted returns the different values once there are enough of them, then starts again.
+// counted returns the different values once there are enough of them in one period, then starts again. Events may come in
+// disorder.
 func (e *Engine) counted(r *compiled, ev *event.Event) ([]string, bool) {
 	if r.Distinct == nil {
 		return nil, true
@@ -147,18 +152,33 @@ func (e *Engine) counted(r *compiled, ev *event.Event) ([]string, bool) {
 		mine = map[string]time.Time{}
 		groups[by] = mine
 	}
+	within := time.Duration(r.Distinct.Within)
+	mine[r.item.Write(ev)] = at
+	newest := slices.MaxFunc(slices.Collect(maps.Values(mine)), time.Time.Compare)
+	var near []string
 	for value, last := range mine {
-		if at.Sub(last) > time.Duration(r.Distinct.Within) {
+		if newest.Sub(last) > within+late {
 			delete(mine, value)
+		} else if at.Sub(last).Abs() <= within {
+			near = append(near, value)
 		}
 	}
-	mine[r.item.Write(ev)] = at
-	if len(mine) < r.Distinct.Count {
+	if len(near) < r.Distinct.Count {
 		return nil, false
 	}
-	out := slices.Sorted(maps.Keys(mine))
-	delete(groups, by)
-	return out, true
+	// Those near the event may lie on both sides of it: look for one period that holds enough of them.
+	slices.SortFunc(near, func(a, b string) int { return mine[a].Compare(mine[b]) })
+	for first, last := 0, 0; first < len(near); first++ {
+		for last < len(near) && mine[near[last]].Sub(mine[near[first]]) <= within {
+			last++
+		}
+		if last-first >= r.Distinct.Count {
+			out := slices.Sorted(slices.Values(near[first:last]))
+			delete(groups, by)
+			return out, true
+		}
+	}
+	return nil, false
 }
 
 // Sampler decides, far from the engine, which events are worth sending to it. It applies the same rules without what it does
@@ -185,7 +205,15 @@ func NewSampler(s *Set, unknown []string, atMost int) *Sampler {
 func (s *Sampler) Keep(e *event.Event) bool {
 	s.match = s.set.matches(e, s.unknown, s.match[:0])
 	keep := false
+	// A rule that is Alone stays silent, and learns nothing, when another one speaks for certain: noting the event for it
+	// would hold back the next one, from which it would have learned.
+	isTaken := slices.ContainsFunc(s.match, func(r *compiled) bool {
+		return !r.Alone && r.Distinct == nil && r.New == nil && r.when.eval(e, s.unknown) == yes
+	})
 	for _, r := range s.match {
+		if r.Alone && isTaken {
+			continue
+		}
 		// Each rule notes the event, even when another one already sends it: the next one has nothing more to tell.
 		if r.Sample == nil || s.isDue(r.ID+"\n"+r.sample.Write(e), e.Time, time.Duration(r.Sample.Every)) {
 			keep = true
@@ -196,7 +224,8 @@ func (s *Sampler) Keep(e *event.Event) bool {
 
 func (s *Sampler) isDue(key string, at time.Time, again time.Duration) bool {
 	id := maphash.String(s.seed, key)
-	if last, known := s.sent[id]; known && at.Sub(last) < again {
+	// The clock of a node may step back.
+	if last, known := s.sent[id]; known && at.Sub(last).Abs() < again {
 		return false
 	}
 	if len(s.sent) >= s.atMost {
