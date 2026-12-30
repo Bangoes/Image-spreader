@@ -80,6 +80,16 @@ spreader:
     resyncSeconds: 900
     # Port of /metrics, /healthz and /readyz.
     port: 8080
+    # Laid over internal/spreader/events.json: what is watched, which changes
+    # count, and the score that they must reach together for a pass (see README
+    # "Events and rules"). Objects are merged, and items with the same id too:
+    #   events:
+    #     passScore: 3
+    #     rules:
+    #       - {id: node-changed, score: 3}
+    #       - {id: pod-came-or-left, disabled: true}
+    # Another source than the default ones needs spreader.rbac.extraRules.
+    events: {}
     # ServiceMonitor (prometheus-operator CRD) scraping /metrics.
     serviceMonitor:
       enabled: false
@@ -289,6 +299,8 @@ spreader:
     annotations: {}
   rbac:
     create: true
+    # Added to the ClusterRole, for the sources added in continuous.events.
+    extraRules: []
 
   resources:
     requests:

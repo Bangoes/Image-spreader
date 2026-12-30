@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the chart follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- `spreader.continuous.events`: what the continuous mode watches, which changes
+  count and how much, and the score that runs a pass. The defaults keep the
+  behaviour of 0.4.0. See README "Events and rules".
+- `spreader.rbac.extraRules`: rights for the sources added there.
+- `eventscore`, a Go module without dependencies in this repository: listeners
+  that turn any source into events of a common format (CloudEvents), one
+  queue, and rules written as data, indexed so that an event only meets the
+  rules that can match it.
+
+### Changed
+
+- The continuous mode uses it: one listener per watched resource, one queue,
+  and rules instead of comparisons written in the code. A pass, its placement
+  and its limits are unchanged.
+- The readiness of a node going from `False` to `Unknown`, or back, also
+  triggers a pass.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

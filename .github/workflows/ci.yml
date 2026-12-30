@@ -36,6 +36,10 @@ jobs:
           fi
       - run: go vet ./...
       - run: go test -race -count=1 -cover ./...
+      # eventscore is a module of its own, so that other programs can use it.
+      - name: eventscore
+        working-directory: eventscore
+        run: go vet ./... && go test -race -count=1 -cover ./...
       # Known vulnerabilities in the Go standard library / modules actually
       # reachable from our code.
       - name: govulncheck

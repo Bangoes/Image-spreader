@@ -11,7 +11,7 @@ image-spreader is a Helm chart with three parts, each one optional:
 |---|---|---|
 | **Spegel** (subchart) | Stateless P2P OCI mirror. Each node shares the layers it already has with the other nodes, through containerd's native mirror configuration. | [spegel-org/spegel][Spegel] |
 | **OpenKruise** (subchart) | Provides `ImagePullJob`: *pull image X on node Y*. kruise-daemon pulls through the CRI, without starting a container, so it also works for distroless images. The pull goes through containerd, so it also goes through Spegel. | [openkruise/kruise][OpenKruise] |
-| **spreader** (this chart) | A small static Go binary (standard library only), run as a CronJob or as a long-running Deployment ([Run modes](#run-modes)), that decides **which image to copy to which node**, and creates the `ImagePullJob`s. | [`internal/spreader/`](internal/spreader/), [`cmd/image-spreader/`](cmd/image-spreader/) |
+| **spreader** (this chart) | A small static Go binary (no third-party code), run as a CronJob or as a long-running Deployment ([Run modes](#run-modes)), that decides **which image to copy to which node**, and creates the `ImagePullJob`s. | [`internal/spreader/`](internal/spreader/), [`cmd/image-spreader/`](cmd/image-spreader/) |
 
 ## Why
 
@@ -195,13 +195,14 @@ pass** (same inventory, placement and limits: `maxPullsPerRun`,
 | Metrics | log line, optional Pushgateway | log line, `/metrics` (Service + optional ServiceMonitor), optional Pushgateway |
 | Extra RBAC | none | `watch` on pods, nodes and the spreader's ImagePullJobs |
 
-**What triggers a pass in continuous mode.** The spreader watches running
-pods, nodes and its own ImagePullJobs, and reduces every object to the fields
-a pass depends on: a pod's node and images; a node's readiness,
+**What triggers a pass in continuous mode.** By default the spreader watches
+running pods, nodes and its own ImagePullJobs, and reduces every object to the
+fields a pass depends on: a pod's node and images; a node's readiness,
 schedulability, labels, taints and image list; a job's completion. Updates
 that change nothing else (status heartbeats, readiness probes, annotations)
 are ignored. A new ImagePullJob does not trigger a pass, its completion does
-(it frees a node and zone slot). Watches only *trigger* passes: every pass
+(it frees a node and zone slot). None of this is in the code: see
+[Events and rules](#events-and-rules). Watches only *trigger* passes: every pass
 still lists everything from the API, so a missed event can delay a pass (at
 most `resyncSeconds`), never make it wrong.
 
@@ -219,6 +220,57 @@ images must be protected within a minute of a deployment, or when you prefer
 scraping `/metrics` to running a Pushgateway. On very large or very busy
 clusters (constant pod churn), raise `continuous.minIntervalSeconds`: each
 pass lists all running pods and nodes.
+
+### Events and rules
+
+In continuous mode, the decision to run a pass goes through three steps that
+do not know each other:
+
+```
+listeners (one per watched resource) -> one queue of events -> rules -> score >= passScore -> pass
+```
+
+- A **source** is a path of the Kubernetes API and the fields to read in its
+  objects. Its listener emits an event only when one of these fields changes.
+- A **rule** says which events count, with which conditions and which score.
+  An index finds the few rules that can match an event; an event that none can
+  match does not enter the queue.
+- The scores of the changes add up until the next pass. `passScore` is what
+  they must reach together. Below it, only `resyncSeconds` runs a pass.
+
+The defaults are in
+[`internal/spreader/events.json`](internal/spreader/events.json): every
+relevant change is worth a pass. `spreader.continuous.events` is laid over
+them: objects are merged, items with the same `id` too, other lists are
+replaced. For example, to wait for ten pods to come or go, but react to a node
+or a finished pull at once, and to follow Deployments as well:
+
+```yaml
+spreader:
+  mode: continuous
+  continuous:
+    events:
+      passScore: 10
+      rules:
+        - {id: node-changed, score: 10}
+        - {id: pull-finished, score: 10}
+        - {id: new-release, events: [apps.deployments.changed], score: 10}
+      sources:
+        - id: deployments
+          type: apps.deployments
+          path: /apis/apps/v1/deployments
+          fields: {images: "spec.template.spec.containers[].image"}
+  rbac:
+    extraRules:
+      - {apiGroups: [apps], resources: [deployments], verbs: [list, watch]}
+```
+
+A pass itself is unchanged: rules only decide *when* it runs, never which image
+goes where. An error in this configuration stops the spreader at startup, with
+the name of the rule or the source.
+
+The queue, the listeners and the rules are a Go module without dependencies,
+[`eventscore`](eventscore/), that other programs can use.
 
 ## Safety
 
@@ -799,7 +851,7 @@ To release, bump `version` / `appVersion` in `Chart.yaml`, then
 **private** on the first push: make it public (package settings on GitHub)
 so that nodes can pull it without `imagePullSecrets`.
 
-To build by hand: the spreader is a static Go binary (standard library only) in a distroless
+To build by hand: the spreader is a static Go binary (no third-party code) in a distroless
 image, built from the [`Dockerfile`](Dockerfile):
 
 ```bash
@@ -817,6 +869,7 @@ tag differs from the chart `appVersion`, `spreader.image.tag` (or
 ```bash
 go vet ./...
 go test ./...                                   # no network, no cluster
+(cd eventscore && go vet ./... && go test ./...)
 helm repo add openkruise https://openkruise.github.io/charts/   # once
 helm dependency build charts/image-spreader
 helm lint --strict charts/image-spreader
@@ -831,7 +884,9 @@ Layout:
 | [`cmd/image-spreader/`](cmd/image-spreader/) | `main`: load config, run one pass, log the summary, push metrics |
 | [`internal/spreader/plan.go`](internal/spreader/plan.go) | Pure placement logic (`Plan`), no I/O |
 | [`internal/spreader/run.go`](internal/spreader/run.go) | One pass against the API: inventory, disk usage, ImagePullJob creation |
-| [`internal/spreader/continuous.go`](internal/spreader/continuous.go) | Continuous mode: watches, debounce, resync, `/metrics` `/healthz` `/readyz` |
+| [`internal/spreader/continuous.go`](internal/spreader/continuous.go) | Continuous mode: debounce, resync, `/metrics` `/healthz` `/readyz` |
+| [`internal/spreader/events.go`](internal/spreader/events.go), [`events.json`](internal/spreader/events.json) | Sources and rules of the continuous mode |
+| [`eventscore/`](eventscore/) | Events, queue, listeners and rules: a separate module, tagged `eventscore/vX.Y.Z` |
 | [`internal/spreader/config.go`](internal/spreader/config.go) | Configuration and defaults |
 
 The binary reads its configuration from `$CONFIG_FILE` (`/app/config.json`),
