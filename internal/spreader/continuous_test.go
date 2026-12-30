@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Bangoes/Image-spreader/eventscore/rule"
 )
 
 func rawJSON(v any) json.RawMessage {
@@ -20,36 +22,104 @@ func rawJSON(v any) json.RawMessage {
 	return b
 }
 
+// watched runs watch events through the listeners and the rules.
+type watched struct {
+	engine    *rule.Engine
+	listeners map[string]*watchListener
+}
+
+func watching(t *testing.T, c *Config) watched {
+	t.Helper()
+	list, err := listenersFor(c, &fakeWatcher{}, "v1beta1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := watched{rule.NewEngine(c.events.set, nil, time.Now), map[string]*watchListener{}}
+	for _, l := range list {
+		out.listeners[l.Name()] = l.(*watchListener)
+	}
+	return out
+}
+
+func (w watched) relevant(source string, ev WatchEvent) bool {
+	e := w.listeners[source].event(ev)
+	return e != nil && w.engine.Accepts(e) && len(w.engine.Handle(e)) > 0
+}
+
 func TestTrackerIgnoresIrrelevantChanges(t *testing.T) {
-	tr := &tracker{sigs: map[string]string{}}
-	pods := watchSpec{name: "pods", sig: podSigFor(cfg(t)), triggerOnAdd: true}
-	jobs := watchSpec{name: "imagepulljobs", sig: jobSig}
+	tr := watching(t, cfg(t))
+	const pods, nodes, jobs = "pods", "nodes", "imagepulljobs"
 
 	p := pod("app:1", "n0")
 	p.Metadata.UID = "p1"
-	eq(t, tr.relevant(&pods, WatchEvent{"ADDED", rawJSON(p)}), true)
+	eq(t, tr.relevant(pods, WatchEvent{"ADDED", rawJSON(p)}), true)
 	// Same node and images (e.g. a readiness change): no pass.
-	eq(t, tr.relevant(&pods, WatchEvent{"MODIFIED", rawJSON(p)}), false)
+	eq(t, tr.relevant(pods, WatchEvent{"MODIFIED", rawJSON(p)}), false)
 	// Re-sent ADDED after a watch restart: no pass.
-	eq(t, tr.relevant(&pods, WatchEvent{"ADDED", rawJSON(p)}), false)
+	eq(t, tr.relevant(pods, WatchEvent{"ADDED", rawJSON(p)}), false)
 	p.Spec.Containers[0].Image = "app:2"
-	eq(t, tr.relevant(&pods, WatchEvent{"MODIFIED", rawJSON(p)}), true)
-	eq(t, tr.relevant(&pods, WatchEvent{"DELETED", rawJSON(p)}), true)
+	eq(t, tr.relevant(pods, WatchEvent{"MODIFIED", rawJSON(p)}), true)
+	eq(t, tr.relevant(pods, WatchEvent{"DELETED", rawJSON(p)}), true)
 
 	n := node("n0", zone("z0"))
 	n.Metadata.UID = "n0"
-	nodes := watchSpec{name: "nodes", sig: nodeSig, triggerOnAdd: true}
-	tr.relevant(&nodes, WatchEvent{"ADDED", rawJSON(n)})
+	tr.relevant(nodes, WatchEvent{"ADDED", rawJSON(n)})
 	n.Status.Conditions = append(n.Status.Conditions, NodeCondition{"MemoryPressure", "False"})
-	eq(t, tr.relevant(&nodes, WatchEvent{"MODIFIED", rawJSON(n)}), false)
+	eq(t, tr.relevant(nodes, WatchEvent{"MODIFIED", rawJSON(n)}), false)
 	n.Spec.Unschedulable = true
-	eq(t, tr.relevant(&nodes, WatchEvent{"MODIFIED", rawJSON(n)}), true)
+	eq(t, tr.relevant(nodes, WatchEvent{"MODIFIED", rawJSON(n)}), true)
 
 	// Our own new ImagePullJob does not trigger; its completion does.
 	j := ImagePullJob{Metadata: ObjectMeta{UID: "j1"}, Spec: ImagePullJobSpec{Image: "app:1"}}
-	eq(t, tr.relevant(&jobs, WatchEvent{"ADDED", rawJSON(j)}), false)
+	eq(t, tr.relevant(jobs, WatchEvent{"ADDED", rawJSON(j)}), false)
 	j.Status.CompletionTime = "2026-01-01T00:00:00Z"
-	eq(t, tr.relevant(&jobs, WatchEvent{"MODIFIED", rawJSON(j)}), true)
+	eq(t, tr.relevant(jobs, WatchEvent{"MODIFIED", rawJSON(j)}), true)
+
+	// Unknown shape: run a pass.
+	eq(t, tr.relevant(jobs, WatchEvent{"ADDED", json.RawMessage(`{}`)}), true)
+}
+
+func TestWatchedPaths(t *testing.T) {
+	paths := func(kruise string, edit func(*Config)) string {
+		list, err := listenersFor(cfg(t, edit), &fakeWatcher{}, kruise)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, l := range list {
+			out = append(out, l.(*watchListener).path)
+		}
+		return strings.Join(out, "\n")
+	}
+	const core = "/api/v1/pods?fieldSelector=status.phase%3DRunning\n/api/v1/nodes"
+	const jobs = "imagepulljobs?labelSelector=app.kubernetes.io%2Fmanaged-by%3Dimage-spreader"
+	eq(t, paths("", func(*Config) {}), core)
+	eq(t, paths("v1beta1", func(c *Config) { c.Job.Namespace = "ns" }), core+"\n/apis/apps.kruise.io/v1beta1/namespaces/ns/"+jobs)
+	eq(t, paths("v1beta1", func(c *Config) { c.PullSecretImages = "podNamespace" }), core+"\n/apis/apps.kruise.io/v1beta1/"+jobs)
+}
+
+// The configuration adds a source and a rule, turns one off, and asks for more
+// than one change, without a line of code.
+func TestEventsAreConfiguration(t *testing.T) {
+	c := cfg(t, func(c *Config) {
+		c.Events = json.RawMessage(`{"passScore":5,"sources":[{"id":"mirrors","type":"x.mirrors","path":"/apis/x/v1/mirrors","fields":{"url":"spec.url"}}],
+			"rules":[{"id":"pod-moved","disabled":true},{"id":"mirror","events":["x.mirrors.*"],"score":5}]}`)
+	})
+	eq(t, c.events.PassScore, 5.0)
+	tr := watching(t, c)
+	p := pod("app:1", "n0")
+	p.Metadata.UID = "p1"
+	eq(t, tr.relevant("pods", WatchEvent{"ADDED", rawJSON(p)}), true)
+	p.Spec.Containers[0].Image = "app:2"
+	eq(t, tr.relevant("pods", WatchEvent{"MODIFIED", rawJSON(p)}), false)
+	eq(t, tr.relevant("mirrors", WatchEvent{"ADDED", json.RawMessage(`{"metadata":{"uid":"m"},"spec":{"url":"a"}}`)}), true)
+	for _, wrong := range []string{`{"rule":[]}`, `{"passScore":0}`, `{"queue":{"size":0}}`, `{"rules":[{"id":"x","events":["y"],"score":1,"when":[{"field":"a","iz":1}]}]}`, `{"sources":[{"id":"x"}]}`} {
+		bad := Defaults()
+		bad.Events = json.RawMessage(wrong)
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s is accepted", wrong)
+		}
+	}
 }
 
 // fakeWatcher replays events pushed on per-path channels.
@@ -199,21 +269,28 @@ func TestContinuousResync(t *testing.T) {
 
 // With requireSpegel, a Spegel pod becoming Ready is a relevant change.
 func TestTrackerSpegelReadiness(t *testing.T) {
-	tr := &tracker{sigs: map[string]string{}}
-	c := cfg(t, func(c *Config) { c.RequireSpegel = true })
-	pods := watchSpec{name: "pods", sig: podSigFor(c), triggerOnAdd: true}
+	const pods = "pods"
+	// Without requireSpegel, no readiness matters.
+	off := watching(t, cfg(t))
+	first := spegelPod("n1", false)
+	first.Metadata.UID = "s1"
+	off.relevant(pods, WatchEvent{"ADDED", rawJSON(first)})
+	first.Status.Conditions[0].Status = "True"
+	eq(t, off.relevant(pods, WatchEvent{"MODIFIED", rawJSON(first)}), false)
+
+	tr := watching(t, cfg(t, func(c *Config) { c.RequireSpegel = true }))
 	sp := spegelPod("n1", false)
 	sp.Metadata.UID = "s1"
-	tr.relevant(&pods, WatchEvent{"ADDED", rawJSON(sp)})
+	tr.relevant(pods, WatchEvent{"ADDED", rawJSON(sp)})
 	sp.Status.Conditions[0].Status = "True"
-	eq(t, tr.relevant(&pods, WatchEvent{"MODIFIED", rawJSON(sp)}), true)
+	eq(t, tr.relevant(pods, WatchEvent{"MODIFIED", rawJSON(sp)}), true)
 	// Readiness of an ordinary pod is still ignored.
 	p := pod("app:1", "n0")
 	p.Metadata.UID = "p1"
 	p.Status.Conditions = []NodeCondition{{"Ready", "False"}}
-	tr.relevant(&pods, WatchEvent{"ADDED", rawJSON(p)})
+	tr.relevant(pods, WatchEvent{"ADDED", rawJSON(p)})
 	p.Status.Conditions[0].Status = "True"
-	eq(t, tr.relevant(&pods, WatchEvent{"MODIFIED", rawJSON(p)}), false)
+	eq(t, tr.relevant(pods, WatchEvent{"MODIFIED", rawJSON(p)}), false)
 }
 
 func TestContinuousConfigValidation(t *testing.T) {

@@ -1,0 +1,45 @@
+{
+  "queue": {"size": 1024, "overflow": "block"},
+  "passScore": 1,
+  "labels": {"reason": "{resource}"},
+  "sources": [
+    {
+      "id": "pods",
+      "type": "kubernetes.pods",
+      "path": "/api/v1/pods?fieldSelector=status.phase%3DRunning",
+      "fields": {
+        "node": "spec.nodeName",
+        "images": "spec.containers[].image",
+        "initImages": "spec.initContainers[].image",
+        "ready": "status.conditions[type=Ready].status"
+      },
+      "context": {"namespace": "metadata.namespace", "labels": "metadata.labels"}
+    },
+    {
+      "id": "nodes",
+      "type": "kubernetes.nodes",
+      "path": "/api/v1/nodes",
+      "fields": {
+        "ready": "status.conditions[type=Ready].status",
+        "unschedulable": "spec.unschedulable",
+        "labels": "metadata.labels",
+        "taints": "spec.taints[].key",
+        "images": "status.images[].names"
+      }
+    },
+    {
+      "id": "imagepulljobs",
+      "type": "kruise.imagepulljobs",
+      "path": "/apis/apps.kruise.io/{kruiseVersion}/{jobScope}imagepulljobs?labelSelector={managedBy}",
+      "fields": {"completed": "status.completionTime"}
+    }
+  ],
+  "rules": [
+    {"id": "pod-came-or-left", "events": ["kubernetes.pods.added", "kubernetes.pods.deleted"], "score": 1},
+    {"id": "pod-moved", "events": ["kubernetes.pods.changed"], "when": [{"field": "changed", "is": ["node", "images", "initImages"]}], "score": 1},
+    {"id": "spegel-readiness", "events": ["kubernetes.pods.changed"], "when": [{"field": "changed", "is": "ready"}], "score": 1},
+    {"id": "node-changed", "events": ["kubernetes.nodes.*"], "score": 1},
+    {"id": "pull-finished", "events": ["kruise.imagepulljobs.changed", "kruise.imagepulljobs.deleted"], "score": 1},
+    {"id": "unreadable", "events": ["unreadable"], "score": 1}
+  ]
+}

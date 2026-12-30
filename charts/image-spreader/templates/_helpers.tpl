@@ -69,6 +69,7 @@ Keys mirror the JSON tags of Config in internal/spreader/config.go.
       "minIntervalSeconds" (int $s.continuous.minIntervalSeconds)
       "resyncSeconds" (int $s.continuous.resyncSeconds)
       "listenAddress" (printf ":%d" (int $s.continuous.port)))
+  "events" $s.continuous.events
   "dryRun" $s.dryRun
   "minCopies" (int $s.replication.minCopies)
   "minZones" (int $s.replication.minZones)

@@ -79,7 +79,12 @@ type Config struct {
 	Job              JobConfig     `json:"job"`
 	Metrics          MetricsConfig `json:"metrics"`
 
+	// Events is laid over events.json: what the continuous mode watches, and
+	// which changes are worth a pass.
+	Events json.RawMessage `json:"events"`
+
 	includeRE, excludeRE []*regexp.Regexp
+	events               *eventSet
 }
 
 // SpegelPodSelector identifies the Spegel pods. Namespace "" = any.
@@ -308,6 +313,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if c.excludeRE, err = compileAll("excludeImages", c.ExcludeImages); err != nil {
+		return err
+	}
+	if c.events, err = compileEvents(c); err != nil {
 		return err
 	}
 	return nil

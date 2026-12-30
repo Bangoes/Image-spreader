@@ -114,6 +114,50 @@
               "minimum": 1,
               "maximum": 65535
             },
+            "events": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "queue": {
+                  "type": "object"
+                },
+                "passScore": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "scores": {
+                  "type": "object"
+                },
+                "lists": {
+                  "type": "object"
+                },
+                "labels": {
+                  "type": "object"
+                },
+                "remember": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "sources": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "rules": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id"
+                    ]
+                  }
+                }
+              }
+            },
             "serviceMonitor": {
               "type": "object",
               "additionalProperties": false,
@@ -531,6 +575,12 @@
           "properties": {
             "create": {
               "type": "boolean"
+            },
+            "extraRules": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
             }
           }
         },

@@ -40,6 +40,9 @@ rules:
     resources: ["imagepulljobs"]
     verbs: {{ toJson (concat $read (list "create")) }}
   {{- end }}
+  {{- with $s.rbac.extraRules }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

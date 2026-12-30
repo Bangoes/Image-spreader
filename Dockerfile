@@ -16,6 +16,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6d
 WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
+COPY eventscore ./eventscore
 COPY internal ./internal
 ARG TARGETOS TARGETARCH VERSION=dev
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
